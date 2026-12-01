@@ -1548,10 +1548,11 @@ impl MasterState {
     }
 
     fn write_input(&self, data: &[u8]) -> io::Result<()> {
+        let encoded = crate::win32_codec::for_conpty_input(data);
         self.pty_write
             .lock()
             .expect("pty mutex poisoned")
-            .write_all(data)
+            .write_all(&encoded)
     }
 
     /// Returns whether the size actually changed, matching the Unix build's

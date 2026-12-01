@@ -10,8 +10,14 @@
 /// `VK_BACK`, the Backspace key's virtual-key code.
 const VK_BACK: u32 = 0x08;
 
+/// `VK_ESCAPE`, the Escape key's virtual-key code.
+const VK_ESCAPE: u32 = 0x1B;
+
 /// Either Ctrl key in a key event's control-key state.
 const CTRL_PRESSED: u32 = 0x0004 | 0x0008;
+
+/// Win32-input-mode `VK_ESCAPE` press + release sequence.
+const WIN32_ESCAPE_KEY: &[u8] = b"\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_";
 
 #[derive(Default)]
 pub(crate) struct Win32InputDecoder {
@@ -70,11 +76,15 @@ impl Win32InputDecoder {
         let text = std::str::from_utf8(body).ok()?;
         let mut parts = text.split(';');
         let vk: u32 = parts.next()?.parse().ok()?;
-        let _sc: u32 = parts.next()?.parse().ok()?;
+        let sc: u32 = parts.next()?.parse().ok()?;
         let uc: u32 = parts.next()?.parse().ok()?;
         let kd: u32 = parts.next()?.parse().ok()?;
         let cs: u32 = parts.next()?.parse().ok()?;
-        let _rc: u32 = parts.next()?.parse().ok()?;
+        let rc: u32 = parts.next()?.parse().ok()?;
+        if vk == VK_ESCAPE {
+            self.high_surrogate = None;
+            return Some(format!("\x1b[{vk};{sc};{uc};{kd};{cs};{rc}_").into_bytes());
+        }
         if kd != 1 || uc == 0 {
             return Some(Vec::new());
         }
@@ -150,6 +160,24 @@ pub(crate) fn typed_as_keys(text: &str) -> Vec<u8> {
         out.extend_from_slice(format!("\x1b[0;0;{unit};1;0;1_\x1b[0;0;{unit};0;0;1_").as_bytes());
     }
     out
+}
+
+/// Expands standalone `ESC` writes into win32-input-mode `VK_ESCAPE` key events
+/// for ConPTY's input pipe. Because `attach` enables
+/// `ENABLE_VIRTUAL_TERMINAL_INPUT`, `sshd`'s outer ConPTY collapses a client's
+/// `VK_ESCAPE` into a bare `0x1B` byte, which the inner ConPTY's VT parser can
+/// stall or drop instead of delivering as an Escape keypress. Real multi-byte
+/// VT sequences (`ESC[A`, `ESC x`, win32-input events) are passed through.
+pub(crate) fn for_conpty_input(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !data.is_empty() && data.iter().all(|&byte| byte == 0x1b) {
+        let mut out = Vec::with_capacity(data.len() * WIN32_ESCAPE_KEY.len());
+        for _ in data {
+            out.extend_from_slice(WIN32_ESCAPE_KEY);
+        }
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(data)
+    }
 }
 
 #[cfg(test)]
@@ -307,6 +335,13 @@ mod win32_input_decoder_tests {
     }
 
     #[test]
+    fn vk_escape_key_event_passes_through_as_win32_input() {
+        let mut decoder = Win32InputDecoder::default();
+        let raw = b"\x1b[27;1;27;1;0;1_\x1b[27;1;27;0;0;1_";
+        assert_eq!(decoder.feed(raw), raw.to_vec());
+    }
+
+    #[test]
     fn a_polish_letter_arrives_as_utf8() {
         let mut decoder = Win32InputDecoder::default();
         let decoded = decoder.feed(b"\x1b[0;0;261;1;0;1_\x1b[0;0;380;1;0;1_");
@@ -335,5 +370,32 @@ mod typed_as_keys_tests {
             typed_as_keys("\u{1b}?"),
             b"\x1b[0;0;27;1;0;1_\x1b[0;0;27;0;0;1_\x1b[0;0;63;1;0;1_\x1b[0;0;63;0;0;1_".to_vec()
         );
+    }
+}
+
+#[cfg(test)]
+mod for_conpty_input_tests {
+    use super::{WIN32_ESCAPE_KEY, for_conpty_input};
+
+    #[test]
+    fn standalone_escape_expands_to_win32_vk_escape_pair() {
+        assert_eq!(for_conpty_input(b"\x1b").as_ref(), WIN32_ESCAPE_KEY);
+    }
+
+    #[test]
+    fn repeated_bare_escapes_expand_each_key() {
+        let mut expected = Vec::new();
+        expected.extend_from_slice(WIN32_ESCAPE_KEY);
+        expected.extend_from_slice(WIN32_ESCAPE_KEY);
+        assert_eq!(for_conpty_input(b"\x1b\x1b").as_ref(), &expected[..]);
+    }
+
+    #[test]
+    fn escape_sequences_and_regular_text_pass_through_unchanged() {
+        assert_eq!(for_conpty_input(b"\x1b[A").as_ref(), b"\x1b[A");
+        assert_eq!(for_conpty_input(b"\x1b[27u").as_ref(), b"\x1b[27u");
+        assert_eq!(for_conpty_input(b"\x1bx").as_ref(), b"\x1bx");
+        assert_eq!(for_conpty_input(b"hello").as_ref(), b"hello");
+        assert_eq!(for_conpty_input(b"").as_ref(), b"");
     }
 }
