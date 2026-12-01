@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.23.0 - 2026-12-01
+
+- Escape (`Esc`) now reaches programs inside Windows ConPTY sessions reliably. `Win32InputDecoder` preserves `VK_ESCAPE` win32-input events instead of collapsing them to a bare `0x1B`, and the Windows master (`for_conpty_input`) expands standalone `0x1B` writes from `ENABLE_VIRTUAL_TERMINAL_INPUT` attach clients back into `VK_ESCAPE` press/release key events so full-screen TUIs such as Claude Code receive them.
+- Updated installer script URLs to `/agent/install.sh` and `/agent/install.ps1` in `README.md` and `scripts/`.
+
 ## 0.22.0 - 2026-11-27
 
 - Sessions speak the OSC 7501 Program Status Protocol. The master answers its support query - Claude Code and others report only once a terminal does - and a program that reports becoming blocked on the user (a permission, a question, a sign-in), done or failed gets a notification saying so, with its own line: "Claude Code needs your permission - approve Bash". Blocked is announced as `quiet` and done or failed as `finished`, so the app's switches for those kinds hold. A program that reports is no longer guessed at from silence, and its OSC 9/777/99 notifications are not relayed twice.
