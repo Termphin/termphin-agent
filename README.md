@@ -68,11 +68,11 @@ terminal on the server, for example to continue on a laptop what you started
 on your phone, put it on your PATH as `termphin`:
 
 ```sh
-curl -fsSL https://termphin.dev/install.sh | sh
+curl -fsSL https://termphin.dev/agent/install.sh | sh
 ```
 
 ```powershell
-irm https://termphin.dev/install.ps1 | iex
+irm https://termphin.dev/agent/install.ps1 | iex
 ```
 
 If the app has already installed the agent, the script only links it:
