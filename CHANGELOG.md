@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.23.1 - 2026-12-16
+
+- A resize keeps what a program drew at the bottom of the screen. Shrinking the terminal moves the top rows into scrollback instead of cutting rows off the bottom, and growing it brings them back, so a program that repaints itself from the top after a resize - Claude Code, for one - lands where it expects. Before, every keyboard opening or closing on a phone left lost or doubled lines in the session, and every reattach replayed them.
+- A shorter device attaching gets the bottom of the screen including the empty row a program's frame ends on, and the cursor stays on its row when the width changes.
+
 ## 0.23.0 - 2026-12-01
 
 - Escape (`Esc`) now reaches programs inside Windows ConPTY sessions reliably. `Win32InputDecoder` preserves `VK_ESCAPE` win32-input events instead of collapsing them to a bare `0x1B`, and the Windows master (`for_conpty_input`) expands standalone `0x1B` writes from `ENABLE_VIRTUAL_TERMINAL_INPUT` attach clients back into `VK_ESCAPE` press/release key events so full-screen TUIs such as Claude Code receive them.
