@@ -1503,6 +1503,13 @@ pub(crate) struct History {
     parser: vt100::Parser<TitleTracker>,
     title: Arc<Mutex<Option<Vec<u8>>>>,
     restored: bool,
+    /// The lowest row of the primary screen the cursor has been on since the
+    /// screen was last erased below it: what has been drawn reaches this
+    /// far, blank or not. A program that keeps a live frame at the bottom
+    /// (an Ink app, Claude Code) ends it with an empty row it moved through
+    /// and counts that row as its own when it redraws after a resize.
+    reached: u16,
+    scan: Scan,
     #[cfg(unix)]
     unsaved: bool,
     #[cfg(unix)]
@@ -1521,6 +1528,8 @@ impl History {
             ),
             title: tracker.title,
             restored: false,
+            reached: 0,
+            scan: Scan::default(),
             #[cfg(unix)]
             unsaved: true,
             #[cfg(unix)]
@@ -1541,7 +1550,8 @@ impl History {
         restored: bool,
     ) -> Self {
         let mut history = Self::new(rows, cols);
-        history.parser.process(screen);
+        history.process(screen);
+        history.reached = history.written_row();
         history.output = output;
         history.restored = restored;
         history
@@ -1553,7 +1563,7 @@ impl History {
     }
 
     pub(crate) fn push(&mut self, data: &[u8]) {
-        self.parser.process(data);
+        self.process(data);
         #[cfg(unix)]
         {
             self.unsaved = true;
@@ -1599,12 +1609,142 @@ impl History {
         relay::screen_line(&rows, cursor, pick)
     }
 
+    /// Feeds [`data`] to the parser, looking at the cursor after every
+    /// piece that can move it down or erase below it, to keep [`Self::reached`].
+    fn process(&mut self, data: &[u8]) {
+        let mut start = 0;
+        for (index, &byte) in data.iter().enumerate() {
+            let (scan, look) = self.scan.step(byte);
+            self.scan = scan;
+            let Some(look) = look else { continue };
+            self.parser.process(&data[start..=index]);
+            start = index + 1;
+            let screen = self.parser.screen();
+            if screen.alternate_screen() {
+                continue;
+            }
+            let (row, _) = screen.cursor_position();
+            self.reached = match look {
+                Look::Moved => self.reached.max(row),
+                Look::Erased => row,
+            };
+        }
+        if start < data.len() {
+            self.parser.process(&data[start..]);
+        }
+    }
+
+    /// The last row of the primary screen with text on it, or the cursor's
+    /// when that is lower. All a screen drawn whole from a snapshot can say
+    /// about how far a program reached: the snapshot moved through every
+    /// row, blank or not.
+    fn written_row(&self) -> u16 {
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        let (cursor_row, _) = screen.cursor_position();
+        (0..rows)
+            .rev()
+            .find(|&row| {
+                (0..cols).any(|col| {
+                    screen
+                        .cell(row, col)
+                        .is_some_and(|cell| cell.has_contents())
+                })
+            })
+            .unwrap_or(0)
+            .max(cursor_row)
+    }
+
+    /// The last row of the primary screen that holds anything a program
+    /// drew: the lowest the cursor reached, or a row with text on it below
+    /// that.
+    fn last_drawn_row(&self) -> u16 {
+        let rows = self.parser.screen().size().0;
+        self.reached.max(self.written_row()).min(rows - 1)
+    }
+
+    /// Takes on the size of the terminal the session is shown on.
+    ///
+    /// The primary screen keeps its bottom where it is, the way the app's
+    /// own terminal does: a screen that gets shorter pushes its top into the
+    /// scrollback and drops only rows nothing reached, one that grows
+    /// brings the scrollback back down. A program redrawing itself after a
+    /// resize counts on that - Claude Code repaints the last screenful of
+    /// what it drew from the top row - and the parser's own resize, which
+    /// cuts rows off the bottom and grows empty ones there, left this copy
+    /// of the session a few lines off after every keyboard opened or closed,
+    /// with lines lost and others doubled in every replay after.
+    ///
+    /// It is done by drawing what the screen holds into a parser of the
+    /// new size, which also rewraps what the terminal wrapped. The
+    /// alternate screen has no scrollback to keep and is only resized.
     pub(crate) fn resize(&mut self, rows: u16, cols: u16) {
-        self.parser.screen_mut().set_size(rows.max(1), cols.max(1));
+        let (rows, cols) = (rows.max(1), cols.max(1));
+        if self.parser.screen().size() != (rows, cols) {
+            if self.parser.screen().alternate_screen() {
+                self.parser.screen_mut().set_size(rows, cols);
+            } else {
+                self.redraw_at(rows, cols);
+            }
+        }
         #[cfg(unix)]
         {
             self.unsaved = true;
         }
+    }
+
+    /// [`Self::resize`] for the primary screen. The rows drawn through
+    /// [`Self::last_drawn_row`] go to the new screen, bottom kept - but never
+    /// so many under the cursor that it would end up above the new screen.
+    fn redraw_at(&mut self, rows: u16, cols: u16) {
+        let screen = self.parser.screen();
+        let old_cols = screen.size().1;
+        let (cursor_row, cursor_col) = screen.cursor_position();
+        let mut line_start = cursor_row;
+        while line_start > 0 && runs_on(screen, line_start - 1, old_cols) {
+            line_start -= 1;
+        }
+        let last = self.last_drawn_row().min(cursor_row + (rows - 1));
+        let (drawn, split) = self.primary_rows(last);
+        let screen = self.parser.screen();
+        let mut modes = screen.attributes_formatted();
+        modes.extend(if screen.hide_cursor() {
+            b"\x1b[?25l"
+        } else {
+            b"\x1b[?25h"
+        });
+        modes.extend(screen.input_mode_formatted());
+
+        let mut parser = vt100::Parser::new_with_callbacks(
+            rows,
+            cols,
+            SCROLLBACK_ROWS,
+            TitleTracker {
+                title: self.title.clone(),
+            },
+        );
+        parser.process(&drawn[..split]);
+        let start = absolute_row(&mut parser);
+        parser.process(&drawn[split..]);
+        let end = absolute_row(&mut parser);
+        let (end_row, _) = parser.screen().cursor_position();
+
+        let offset =
+            usize::from(cursor_row - line_start) * usize::from(old_cols) + usize::from(cursor_col);
+        let target = start + offset / usize::from(cols);
+        let column = offset % usize::from(cols);
+        let up = end.saturating_sub(target).min(usize::from(end_row));
+        let mut place = b"\r".to_vec();
+        if up > 0 {
+            place.extend(format!("\x1b[{up}A").as_bytes());
+        }
+        if column > 0 {
+            place.extend(format!("\x1b[{column}C").as_bytes());
+        }
+        place.extend(modes);
+        parser.process(&place);
+        self.parser = parser;
+        self.reached = end_row;
     }
 
     /// The session as a terminal of its own size is shown it: the snapshot
@@ -1640,7 +1780,15 @@ impl History {
             output.extend(self.parser.screen().state_formatted());
             return output;
         }
-        output.extend(self.primary_lines(client_rows));
+        let rows = self.parser.screen().size().0;
+        let last = if client_rows >= rows {
+            rows - 1
+        } else {
+            let (cursor_row, _) = self.parser.screen().cursor_position();
+            self.last_drawn_row()
+                .min(cursor_row.saturating_add(client_rows.max(1) - 1))
+        };
+        output.extend(self.primary_lines(last));
         let screen = self.parser.screen();
         output.extend(screen.attributes_formatted());
         output.extend(if screen.hide_cursor() {
@@ -1652,15 +1800,38 @@ impl History {
         output
     }
 
-    /// The scrollback and then the screen, row after row, a row the
-    /// terminal wrapped running on into the next one - across the top of
-    /// the screen too, or a line that wrapped there is torn in two.
+    /// The scrollback and then the screen's rows through [`last`], row after
+    /// row, a row the terminal wrapped running on into the next one - across
+    /// the top of the screen too, or a line that wrapped there is torn in
+    /// two - and the cursor put back relative to the last row written.
     ///
-    /// The blank rows below the cursor are written only to a client at least
-    /// as tall as this screen, where they keep the screen's own layout - a
-    /// prompt at the top after `clear`. To a shorter one they would push
-    /// the cursor's row up past where it is put back.
-    fn primary_lines(&mut self, client_rows: u16) -> Vec<u8> {
+    /// A client at least as tall as this screen gets every row, blank ones
+    /// below the cursor too, which keep the screen's own layout - a prompt
+    /// at the top after `clear`. To a shorter one they would push the
+    /// cursor's row up past where it is put back, so it gets the rows
+    /// through the last one drawn ([`Self::last_drawn_row`]): an empty row a
+    /// program ended its frame with is one of them.
+    fn primary_lines(&mut self, last: u16) -> Vec<u8> {
+        let (mut output, _) = self.primary_rows(last);
+        let screen = self.parser.screen();
+        let (rows, _) = screen.size();
+        let (cursor_row, cursor_col) = screen.cursor_position();
+        let last = last.min(rows.saturating_sub(1)).max(cursor_row);
+        output.push(b'\r');
+        let up = last.saturating_sub(cursor_row);
+        if up > 0 {
+            output.extend(format!("\x1b[{up}A").as_bytes());
+        }
+        if cursor_col > 0 {
+            output.extend(format!("\x1b[{cursor_col}C").as_bytes());
+        }
+        output
+    }
+
+    /// The rows [`Self::primary_lines`] writes, without putting the cursor
+    /// back, and where in them the line the cursor is on starts: the first
+    /// of the rows the terminal wrapped it over.
+    fn primary_rows(&mut self, last: u16) -> (Vec<u8>, usize) {
         let screen = self.parser.screen_mut();
         let (rows, cols) = screen.size();
         screen.set_scrollback(usize::MAX);
@@ -1678,34 +1849,25 @@ impl History {
         }
         screen.set_scrollback(0);
 
-        let (cursor_row, cursor_col) = screen.cursor_position();
+        let (cursor_row, _) = screen.cursor_position();
+        let mut line_start = cursor_row;
+        while line_start > 0 && runs_on(screen, line_start - 1, cols) {
+            line_start -= 1;
+        }
         let lines: Vec<Vec<u8>> = screen.rows_formatted(0, cols).collect();
-        let last = if client_rows >= rows {
-            rows.saturating_sub(1)
-        } else {
-            lines
-                .iter()
-                .rposition(|line| !line.is_empty())
-                .and_then(|row| u16::try_from(row).ok())
-                .unwrap_or(0)
-                .max(cursor_row)
-        };
+        let last = last.min(rows.saturating_sub(1)).max(cursor_row);
+        let mut split = output.len();
         for (row, line) in (0..=last).zip(&lines) {
+            if row == line_start {
+                split = output.len();
+            }
             output.extend(line);
             output.extend(b"\x1b[m");
             if row < last && !runs_on(screen, row, cols) {
                 output.extend(b"\r\n");
             }
         }
-        output.push(b'\r');
-        let up = last.saturating_sub(cursor_row);
-        if up > 0 {
-            output.extend(format!("\x1b[{up}A").as_bytes());
-        }
-        if cursor_col > 0 {
-            output.extend(format!("\x1b[{cursor_col}C").as_bytes());
-        }
-        output
+        (output, split)
     }
 
     pub(crate) fn seed_restored(&mut self, scrollback: &[u8], after_reboot: bool) {
@@ -1720,6 +1882,82 @@ impl History {
             b"\r\n\x1b[33mthe previous shell is gone - new shell, same directory\x1b[0m\r\n\r\n"
                 .as_slice()
         });
+    }
+}
+
+/// Which row of everything `parser` holds, scrollback first, its cursor is
+/// on.
+fn absolute_row<C: vt100::Callbacks>(parser: &mut vt100::Parser<C>) -> usize {
+    let screen = parser.screen_mut();
+    screen.set_scrollback(usize::MAX);
+    let depth = screen.scrollback();
+    screen.set_scrollback(0);
+    depth + usize::from(screen.cursor_position().0)
+}
+
+/// What [`History::process`] looks at the cursor for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    /// It may have moved down.
+    Moved,
+    /// The screen below it was erased.
+    Erased,
+}
+
+/// Where the output is in an escape sequence, just enough to tell the ones
+/// after which the cursor may be lower ([`Look`]) from everything else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Scan {
+    #[default]
+    Ground,
+    Escape,
+    /// A CSI sequence, with its first parameter so far.
+    Csi(u16),
+    /// A string sequence (OSC, DCS, APC, PM) running to BEL or ST.
+    Text,
+    TextEscape,
+}
+
+impl Scan {
+    fn step(self, byte: u8) -> (Scan, Option<Look>) {
+        match (self, byte) {
+            (Scan::Csi(_) | Scan::Text | Scan::TextEscape | Scan::Escape, 0x18 | 0x1a) => {
+                (Scan::Ground, None)
+            }
+            (Scan::Csi(_), 0x1b) => (Scan::Escape, None),
+            (Scan::Ground, 0x1b) => (Scan::Escape, None),
+            (Scan::Ground, b'\n' | 0x0b | 0x0c) => (Scan::Ground, Some(Look::Moved)),
+            (Scan::Ground, _) => (Scan::Ground, None),
+            (Scan::Escape, b'[') => (Scan::Csi(0), None),
+            (Scan::Escape, b']' | b'P' | b'_' | b'^' | b'X') => (Scan::Text, None),
+            (Scan::Escape, b'D' | b'E' | b'8') => (Scan::Ground, Some(Look::Moved)),
+            (Scan::Escape, b'c') => (Scan::Ground, Some(Look::Erased)),
+            (Scan::Escape, 0x20..=0x2f) => (Scan::Escape, None),
+            (Scan::Escape, _) => (Scan::Ground, None),
+            (Scan::Csi(first), b'0'..=b'9') => (
+                Scan::Csi(
+                    first
+                        .saturating_mul(10)
+                        .saturating_add(u16::from(byte - b'0')),
+                ),
+                None,
+            ),
+            (Scan::Csi(first), 0x40..=0x7e) => (
+                Scan::Ground,
+                match byte {
+                    b'B' | b'E' | b'H' | b'f' | b'd' | b'e' | b'u' => Some(Look::Moved),
+                    b'J' if first == 0 || first == 2 => Some(Look::Erased),
+                    _ => None,
+                },
+            ),
+            (Scan::Csi(_), b';' | b':' | b'<'..=b'?' | 0x20..=0x2f) => (Scan::Csi(u16::MAX), None),
+            (Scan::Csi(first), _) => (Scan::Csi(first), None),
+            (Scan::Text, 0x07) => (Scan::Ground, None),
+            (Scan::Text, 0x1b) => (Scan::TextEscape, None),
+            (Scan::Text, _) => (Scan::Text, None),
+            (Scan::TextEscape, b'\\') => (Scan::Ground, None),
+            (Scan::TextEscape, _) => (Scan::Text, None),
+        }
     }
 }
 
@@ -2879,7 +3117,7 @@ mod tests {
     /// Every line a replayed terminal holds, scrollback first, with the rows
     /// a wrap carried on joined back into one and the blank rows below the
     /// last line dropped.
-    fn logical_lines(parser: &mut vt100::Parser) -> Vec<String> {
+    fn logical_lines<C: vt100::Callbacks>(parser: &mut vt100::Parser<C>) -> Vec<String> {
         let (rows, cols) = parser.screen().size();
         let mut lines = Vec::new();
         let mut current = String::new();
@@ -2968,6 +3206,221 @@ mod tests {
         assert_eq!(
             replayed.screen().contents_between(11, 0, 11, 50),
             "$ echo hi"
+        );
+    }
+
+    /// What a program with a live frame at the bottom has drawn - Claude
+    /// Code, say: forty lines, a status line, and the empty row its frame
+    /// ends with, with the cursor parked two rows up on its input box.
+    fn framed() -> Vec<String> {
+        let mut content: Vec<String> = (0..40).map(|i| format!("line {i}")).collect();
+        content.push("status".into());
+        content.push(String::new());
+        content
+    }
+
+    fn draw_framed(history: &mut History) {
+        history.push(framed().join("\r\n").as_bytes());
+        history.push(b"\x1b[2A");
+    }
+
+    /// The program's repaint after a resize to [`rows`]: back down to the
+    /// end of its frame, every row erased, its last screenful from the top
+    /// row, and the cursor parked again.
+    fn redraw_framed(rows: u16) -> Vec<u8> {
+        let content = framed();
+        let mut bytes = b"\x1b[2B\x1b[H".to_vec();
+        for _ in 0..rows {
+            bytes.extend(b"\x1b[2K\x1b[1B");
+        }
+        bytes.extend(b"\x1b[H");
+        bytes.extend(
+            content[content.len() - usize::from(rows)..]
+                .join("\r\n")
+                .as_bytes(),
+        );
+        bytes.extend(b"\x1b[2A");
+        bytes
+    }
+
+    fn framed_lines() -> Vec<String> {
+        let mut lines = framed();
+        lines.pop();
+        lines
+    }
+
+    #[test]
+    fn a_shorter_screen_keeps_its_bottom_for_a_frame_redrawn_from_the_top() {
+        let mut history = History::new(20, 40);
+        draw_framed(&mut history);
+
+        history.resize(10, 40);
+        history.push(&redraw_framed(10));
+
+        assert_eq!(logical_lines(&mut history.parser), framed_lines());
+    }
+
+    #[test]
+    fn growing_back_brings_the_scrollback_down_under_the_redraw() {
+        let mut history = History::new(20, 40);
+        draw_framed(&mut history);
+
+        for rows in [10, 20, 13, 20, 10, 20] {
+            history.resize(rows, 40);
+            history.push(&redraw_framed(rows));
+            assert_eq!(
+                logical_lines(&mut history.parser),
+                framed_lines(),
+                "after a resize to {rows} rows"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shorter_client_gets_the_empty_row_a_frame_ends_with() {
+        let mut history = History::new(20, 40);
+        draw_framed(&mut history);
+
+        let mut replayed = vt100::Parser::new(10, 40, SCROLLBACK_ROWS);
+        replayed.process(&history.snapshot_for(10));
+        history.resize(10, 40);
+        let redraw = redraw_framed(10);
+        history.push(&redraw);
+        replayed.process(&redraw);
+
+        assert_eq!(logical_lines(&mut replayed), framed_lines());
+        assert_eq!(logical_lines(&mut history.parser), framed_lines());
+    }
+
+    #[test]
+    fn a_shorter_screen_keeps_the_cursor_on_it_when_rows_below_were_drawn() {
+        let mut history = History::new(20, 40);
+        for i in 0..19 {
+            history.push(format!("line {i}\r\n").as_bytes());
+        }
+        history.push(b"status\x1b[H$ ");
+
+        history.resize(5, 40);
+
+        assert_eq!(history.parser.screen().cursor_position(), (0, 2));
+        assert_eq!(
+            history
+                .parser
+                .screen()
+                .contents_between(0, 0, 0, 40)
+                .trim_end(),
+            "$ ne 0"
+        );
+    }
+
+    #[test]
+    fn a_resumed_history_reaches_only_as_far_as_its_screen_was_written() {
+        let mut history = History::new(20, 40);
+        history.push(b"old output\r\n\x1b[2J\x1b[H$ ");
+        let mut resumed = History::resumed(
+            20,
+            40,
+            &history.snapshot(),
+            OutputLog::new(OUTPUT_LOG_BYTES),
+            false,
+        );
+
+        resumed.resize(10, 40);
+
+        assert_eq!(resumed.parser.screen().cursor_position(), (0, 2));
+        assert_eq!(
+            resumed
+                .parser
+                .screen()
+                .contents_between(0, 0, 0, 40)
+                .trim_end(),
+            "$"
+        );
+    }
+
+    #[test]
+    fn a_narrower_screen_puts_the_cursor_back_on_its_rewrapped_line() {
+        let mut history = History::new(10, 20);
+        history.push(b"0123456789012345678901234567890\r\n$ ab");
+
+        history.resize(10, 10);
+        history.push(b"X");
+
+        let screen = history.parser.screen();
+        assert_eq!(screen.cursor_position(), (4, 5));
+        assert_eq!(screen.contents_between(4, 0, 4, 10).trim_end(), "$ abX");
+        assert_eq!(screen.contents_between(3, 0, 3, 10).trim_end(), "0");
+    }
+
+    #[test]
+    fn a_narrower_screen_keeps_the_cursor_inside_a_wrapped_line() {
+        let mut history = History::new(10, 20);
+        history.push(b"abcdefghijklmnopqrstuvwxy");
+
+        history.resize(10, 10);
+        history.push(b"Z");
+
+        assert_eq!(history.parser.screen().cursor_position(), (2, 6));
+        assert_eq!(
+            logical_lines(&mut history.parser),
+            vec!["abcdefghijklmnopqrstuvwxyZ".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_shorter_client_keeps_the_cursor_on_its_row_with_rows_drawn_below() {
+        let mut history = History::new(20, 40);
+        for i in 0..19 {
+            history.push(format!("row {i}\r\n").as_bytes());
+        }
+        history.push(b"status\x1b[6;3H");
+
+        let mut replayed = vt100::Parser::new(10, 40, SCROLLBACK_ROWS);
+        replayed.process(&history.snapshot_for(10));
+
+        let (row, col) = replayed.screen().cursor_position();
+        assert_eq!(col, 2);
+        assert_eq!(
+            replayed
+                .screen()
+                .contents_between(row, 0, row, 40)
+                .trim_end(),
+            "row 5"
+        );
+    }
+
+    #[test]
+    fn only_a_plain_erase_below_forgets_how_far_the_cursor_reached() {
+        for (erase, reached) in [
+            (&b"\x1b[J"[..], 2),
+            (b"\x1b[0J", 2),
+            (b"\x1b[2J", 2),
+            (b"\x1b[?0J", 9),
+            (b"\x1b[1J", 9),
+            (b"\x1b[\x18J", 9),
+        ] {
+            let mut history = History::new(10, 20);
+            history.push(b"\x1b[10;1H\x1b[3;1H");
+            history.push(erase);
+            assert_eq!(history.reached, reached, "after {erase:?}");
+        }
+    }
+
+    #[test]
+    fn a_shorter_screen_still_drops_the_rows_under_a_prompt_after_clear() {
+        let mut history = History::new(20, 40);
+        history.push(b"old output\r\n\x1b[2J\x1b[H$ ");
+
+        history.resize(10, 40);
+
+        assert_eq!(history.parser.screen().cursor_position(), (0, 2));
+        assert_eq!(
+            history
+                .parser
+                .screen()
+                .contents_between(0, 0, 0, 40)
+                .trim_end(),
+            "$"
         );
     }
 }
