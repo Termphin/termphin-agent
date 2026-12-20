@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.24.0 - 2026-12-20
+
+- `termphin-agent restore [name...]` starts again the sessions a restart stopped, all of them when no name is given, without attaching: each comes back in its saved directory with its scrollback and waits for a client, the way opening it would have brought it back. It prints each session it started, skips one that is already running or gone, so asking twice does no harm, and gives the shells `TERM=xterm-256color` when the command channel carries none. The app runs it for "Restore all".
+
 ## 0.23.1 - 2026-12-16
 
 - A resize keeps what a program drew at the bottom of the screen. Shrinking the terminal moves the top rows into scrollback instead of cutting rows off the bottom, and growing it brings them back, so a program that repaints itself from the top after a resize - Claude Code, for one - lands where it expects. Before, every keyboard opening or closing on a phone left lost or doubled lines in the session, and every reattach replayed them.
