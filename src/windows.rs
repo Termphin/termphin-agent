@@ -2293,6 +2293,12 @@ pub(crate) fn program_status_command(name: &str, body: &[u8]) -> io::Result<()> 
     control_command(name, crate::FRAME_PROGRAM_STATUS, body)
 }
 
+/// Brings [name] back without attaching. Nothing is reported restorable on
+/// Windows yet, so `restore` never gets here; kept for parity with Unix.
+pub(crate) fn start_detached(name: &str) -> io::Result<()> {
+    connect_or_create(name, TermSize { cols: 80, rows: 24 }).map(drop)
+}
+
 pub(crate) fn kill_command(name: &str) -> io::Result<()> {
     control_command(name, FRAME_KILL, &[])
 }
