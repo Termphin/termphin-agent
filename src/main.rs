@@ -320,6 +320,8 @@ usage: termphin <command>
   ls                    list sessions
   rename <old> <new>    rename a session
   kill <name>           end a session
+  restore [name...]     start again the sessions a restart stopped, without
+                        attaching; all of them when no name is given
   notify [title] [body] show a notification in Termphin (or any terminal that
                         reads OSC 777), e.g. at the end of a long command
   presence              tell the user's apps this machine is online, with its
@@ -402,6 +404,7 @@ fn run() -> io::Result<()> {
             platform::rename_command(&old_name, &new_name)?;
         }
         "kill" => platform::kill_command(&required_name(args.next())?)?,
+        "restore" => restore_command(args.collect())?,
         "notify" => notify_command(args.next(), args.collect::<Vec<_>>().join(" "))?,
         "presence" => presence::report(None, true),
         "hook" => {
@@ -606,6 +609,62 @@ pub(crate) enum Ending {
 /// restores its screen and working directory.
 pub(crate) fn restorable_sessions() -> Vec<(String, u64)> {
     platform::restorable_sessions()
+}
+
+/// Starts again the [restorable_sessions] named in [names], or all of them
+/// when [names] is empty, without attaching: each comes back in its saved
+/// directory with its scrollback and waits for a client, as if it had never
+/// stopped. A name that is not restorable - already running, or gone - is
+/// skipped, so asking twice does no harm. Prints each session it started.
+///
+/// The app runs this over a plain command channel, which carries no
+/// terminal type; the shells get the one an attach would have given them.
+fn restore_command(names: Vec<String>) -> io::Result<()> {
+    for name in &names {
+        validate_name(name)?;
+    }
+    let chosen = sessions_to_restore(
+        restorable_sessions()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect(),
+        &names,
+    );
+    if chosen.is_empty() {
+        return Ok(());
+    }
+    if env::var_os("TERM").is_none_or(|term| term.is_empty()) {
+        unsafe { env::set_var("TERM", "xterm-256color") };
+    }
+    let mut failed = 0;
+    for name in &chosen {
+        match platform::start_detached(name) {
+            Ok(()) => println!("{name}"),
+            Err(error) => {
+                eprintln!("termphin-agent: {name}: {error}");
+                failed += 1;
+            }
+        }
+    }
+    if failed > 0 {
+        return Err(io::Error::other(format!(
+            "{failed} of {} sessions could not be restored",
+            chosen.len()
+        )));
+    }
+    Ok(())
+}
+
+/// The restorable sessions [restore_command] starts: every one when nothing
+/// is named, otherwise those named, in the order they are restorable.
+fn sessions_to_restore(restorable: Vec<String>, names: &[String]) -> Vec<String> {
+    if names.is_empty() {
+        return restorable;
+    }
+    restorable
+        .into_iter()
+        .filter(|name| names.contains(name))
+        .collect()
 }
 
 pub(crate) fn sessions() -> io::Result<Vec<SessionInfo>> {
@@ -1983,6 +2042,17 @@ pub(crate) struct ClientQueue {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restore_starts_every_stopped_session_or_only_those_named() {
+        let restorable = || vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        assert_eq!(super::sessions_to_restore(restorable(), &[]), restorable());
+        assert_eq!(
+            super::sessions_to_restore(restorable(), &["c".to_owned(), "a".to_owned()]),
+            vec!["a".to_owned(), "c".to_owned()]
+        );
+        assert!(super::sessions_to_restore(restorable(), &["running".to_owned()]).is_empty());
+    }
+
     #[test]
     fn the_master_names_its_version_in_a_private_sequence() {
         let marker = String::from_utf8(super::master_version_marker()).unwrap();
