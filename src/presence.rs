@@ -292,8 +292,20 @@ fn program_json(program: Option<&crate::status::Summary>) -> String {
         .msg
         .as_deref()
         .map(|msg| msg.chars().take(200).collect::<String>());
+    let tasks = program
+        .tasks
+        .as_ref()
+        .map(|tasks| {
+            format!(
+                ",\"tasks\":{{\"count\":{},\"waits\":{},\"title\":{}}}",
+                tasks.count,
+                tasks.waits,
+                optional(tasks.title.as_deref())
+            )
+        })
+        .unwrap_or_default();
     format!(
-        ",\"program\":{{\"state\":\"{}\",\"kind\":{},\"app\":{},\"msg\":{}}}",
+        ",\"program\":{{\"state\":\"{}\",\"kind\":{},\"app\":{},\"msg\":{}{tasks}}}",
         program.state.as_str(),
         optional(program.kind.map(crate::status::BlockedKind::as_str)),
         optional(program.app.as_deref()),
@@ -482,9 +494,29 @@ mod tests {
                 kind: Some(crate::status::BlockedKind::Permission),
                 app: Some("claude".to_owned()),
                 msg: Some("Bash: \"npm test\"".to_owned()),
+                tasks: None,
             }),
         });
-        let text = plaintext(&[agent], &[], 1);
+        let mut waiting = session("waiting");
+        waiting.activity = Some(crate::Activity {
+            state: crate::ActivityState::Working,
+            command: Some("claude".to_owned()),
+            program: Some(crate::status::Summary {
+                state: crate::status::ProgramState::Working,
+                kind: None,
+                app: Some("claude-code".to_owned()),
+                msg: Some("1 shell still running".to_owned()),
+                tasks: Some(crate::status::Tasks {
+                    count: 1,
+                    waits: true,
+                    title: Some("Run the \"unit\" tests".to_owned()),
+                }),
+            }),
+        });
+        let text = plaintext(&[agent, waiting], &[], 1);
+        assert!(text.contains(
+            ",\"msg\":\"1 shell still running\",\"tasks\":{\"count\":1,\"waits\":true,\"title\":\"Run the \\\"unit\\\" tests\"}}"
+        ));
         assert!(text.contains(
             ",\"program\":{\"state\":\"blocked\",\"kind\":\"permission\",\"app\":\"claude\",\"msg\":\"Bash: \\\"npm test\\\"\"}"
         ));

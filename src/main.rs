@@ -820,22 +820,33 @@ impl Activity {
 
     /// The seventh field of a status line: the program's own state, its
     /// kind of block, its identifier and its message in URL-safe base64,
-    /// separated by `;` - empty when the program says nothing.
+    /// separated by `;` - empty when the program says nothing. With
+    /// background tasks three more follow: how many, `waits` or `left`, and
+    /// the title of the oldest in URL-safe base64.
     pub(crate) fn program_field(&self) -> String {
         let Some(program) = &self.program else {
             return String::new();
         };
-        format!(
+        let encoded = |text: Option<&str>| {
+            text.map(|text| presence::encode_base64url(text.as_bytes()))
+                .unwrap_or_default()
+        };
+        let mut field = format!(
             "{};{};{};{}",
             program.state.as_str(),
             program.kind.map(status::BlockedKind::as_str).unwrap_or(""),
             program.app.as_deref().unwrap_or(""),
-            program
-                .msg
-                .as_deref()
-                .map(|msg| presence::encode_base64url(msg.as_bytes()))
-                .unwrap_or_default()
-        )
+            encoded(program.msg.as_deref())
+        );
+        if let Some(tasks) = &program.tasks {
+            field.push_str(&format!(
+                ";{};{};{}",
+                tasks.count,
+                if tasks.waits { "waits" } else { "left" },
+                encoded(tasks.title.as_deref())
+            ));
+        }
+        field
     }
 
     /// Reads [`Self::program_field`] back.
@@ -847,16 +858,26 @@ impl Activity {
             .next()
             .filter(|app| !app.is_empty())
             .map(str::to_owned);
-        let msg = parts
+        let decoded = |text: Option<&str>| {
+            text.filter(|text| !text.is_empty())
+                .and_then(presence::decode_base64url)
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+        };
+        let msg = decoded(parts.next());
+        let tasks = parts
             .next()
-            .filter(|msg| !msg.is_empty())
-            .and_then(presence::decode_base64url)
-            .and_then(|bytes| String::from_utf8(bytes).ok());
+            .and_then(|count| count.parse().ok())
+            .map(|count| status::Tasks {
+                count,
+                waits: parts.next() == Some("waits"),
+                title: decoded(parts.next()),
+            });
         Some(status::Summary {
             state,
             kind,
             app,
             msg,
+            tasks,
         })
     }
 }
@@ -2111,6 +2132,11 @@ mod tests {
                 kind: Some(status::BlockedKind::Question),
                 app: Some("claude".to_owned()),
                 msg: Some("Which branch; main or dev?".to_owned()),
+                tasks: Some(status::Tasks {
+                    count: 2,
+                    waits: true,
+                    title: Some("Build; then test".to_owned()),
+                }),
             }),
         };
         let line = format!(

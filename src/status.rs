@@ -132,6 +132,7 @@ pub(crate) struct Report {
     pub(crate) kind: Option<BlockedKind>,
     pub(crate) app: Option<String>,
     pub(crate) msg: Option<String>,
+    pub(crate) title: Option<String>,
 }
 
 /// What an OSC body after `7501;` is: the support query, a report, or
@@ -180,9 +181,10 @@ pub(crate) fn parse(body: &[u8]) -> Option<Sequence> {
         Some(encoded) => Some(decode_text(encoded, MAX_MSG_ENCODED, MAX_MSG)?),
         None => None,
     };
-    if let Some(encoded) = pairs.get("title") {
-        decode_text(encoded, MAX_TITLE_ENCODED, MAX_TITLE)?;
-    }
+    let title = match pairs.get("title") {
+        Some(encoded) => Some(decode_text(encoded, MAX_TITLE_ENCODED, MAX_TITLE)?),
+        None => None,
+    };
     let app = pairs
         .get("app")
         .filter(|app| valid_app(app))
@@ -200,6 +202,7 @@ pub(crate) fn parse(body: &[u8]) -> Option<Sequence> {
         kind,
         app,
         msg: msg.filter(|msg| !msg.is_empty()),
+        title: title.filter(|title| !title.trim().is_empty()),
     }))
 }
 
@@ -253,7 +256,12 @@ struct Record {
     kind: Option<BlockedKind>,
     app: Option<String>,
     msg: Option<String>,
+    title: Option<String>,
+    began: Instant,
     updated: Instant,
+    /// Whether the program finished a turn with this task still going, which
+    /// makes it one nobody waits for: a server, a watcher.
+    left: bool,
 }
 
 /// A moment worth telling the user about, from the record at the root or
@@ -302,6 +310,33 @@ pub(crate) struct Summary {
     pub(crate) kind: Option<BlockedKind>,
     pub(crate) app: Option<String>,
     pub(crate) msg: Option<String>,
+    pub(crate) tasks: Option<Tasks>,
+}
+
+/// The background tasks a program at rest has: how many, whether it waits
+/// for them before going on ([waits]) or left them running after its turn,
+/// and what the oldest is about, when that can be told.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Tasks {
+    pub(crate) count: usize,
+    pub(crate) waits: bool,
+    pub(crate) title: Option<String>,
+}
+
+/// How many tasks a working program says it only waits for: Claude Code ends
+/// its line with "still running" then - "2 shells still running" - and counts
+/// neither servers nor watchers. `None` for any other line, which is about
+/// the work itself.
+fn waited_tasks(msg: &str) -> Option<usize> {
+    let tasks = msg.trim().strip_suffix("still running")?;
+    if !tasks.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let count = tasks
+        .split_whitespace()
+        .filter_map(|word| word.parse::<usize>().ok())
+        .try_fold(0_usize, usize::checked_add)?;
+    (count > 0).then_some(count)
 }
 
 /// The records one session's programs reported, and the notifications they
@@ -336,8 +371,16 @@ impl ProgramStatus {
             kind: report.kind,
             app: report.app,
             msg: report.msg,
+            title: report.title,
+            began: before.as_ref().map_or(now, |before| before.began),
             updated: now,
+            left: before.as_ref().is_some_and(|before| before.left),
         };
+        if report.id.is_empty() && !matches!(state, ProgramState::Working | ProgramState::Blocked) {
+            for task in self.records.values_mut() {
+                task.left |= task.state == ProgramState::Working;
+            }
+        }
         let event = match state {
             ProgramState::Blocked
                 if before.as_ref().is_none_or(|before| {
@@ -468,8 +511,17 @@ impl ProgramStatus {
     }
 
     /// The user is at the session - typing, or just attached - so what was
-    /// finished or failed has been seen.
+    /// finished or failed has been seen. A program whose turn left tasks
+    /// running stays on record, idle: without it they would be all there is,
+    /// and read as the program at work.
     pub(crate) fn seen(&mut self) {
+        if self.records.values().any(|record| record.left)
+            && let Some(root) = self.records.get_mut("")
+            && matches!(root.state, ProgramState::Done | ProgramState::Error)
+        {
+            root.state = ProgramState::Idle;
+            root.msg = None;
+        }
         self.records
             .retain(|_, record| !matches!(record.state, ProgramState::Done | ProgramState::Error));
     }
@@ -481,21 +533,83 @@ impl ProgramStatus {
         !self.records.is_empty()
     }
 
-    /// The record that wants the user most - the newest among equals - or
-    /// `None` when nothing is reported.
+    /// The record that wants the user most - the newest among equals, but
+    /// for work the program's own before a task's - or `None` when nothing is
+    /// reported. A program that is idle itself is not working because a task
+    /// it left is: it is idle, with that task.
     pub(crate) fn summary(&self) -> Option<Summary> {
         let (id, record) = self.records.iter().max_by(|a, b| {
             a.1.state
                 .urgency()
                 .cmp(&b.1.state.urgency())
+                .then_with(|| {
+                    let own = |id: &str, record: &Record| {
+                        record.state == ProgramState::Working && id.is_empty()
+                    };
+                    own(a.0, a.1).cmp(&own(b.0, b.1))
+                })
                 .then(a.1.updated.cmp(&b.1.updated))
         })?;
+        let app = record.app.clone().or_else(|| self.inherited_app(id));
+        if record.state == ProgramState::Working
+            && !id.is_empty()
+            && self
+                .records
+                .get("")
+                .is_some_and(|root| root.state == ProgramState::Idle)
+        {
+            let tasks = self.tasks(|_| true);
+            return Some(Summary {
+                state: ProgramState::Idle,
+                kind: None,
+                app,
+                msg: None,
+                tasks: Some(Tasks {
+                    count: tasks.len(),
+                    waits: false,
+                    title: tasks.first().and_then(|task| task.title.clone()),
+                }),
+            });
+        }
+        let waited = (record.state == ProgramState::Working && id.is_empty())
+            .then(|| record.msg.as_deref().and_then(waited_tasks))
+            .flatten()
+            .map(|count| {
+                let tasks = self.tasks(|task| !task.left);
+                Tasks {
+                    count,
+                    waits: true,
+                    title: tasks
+                        .first()
+                        .filter(|_| tasks.len() == count)
+                        .and_then(|task| task.title.clone()),
+                }
+            });
         Some(Summary {
             state: record.state,
             kind: record.kind,
-            app: record.app.clone().or_else(|| self.inherited_app(id)),
+            app,
             msg: record.msg.clone(),
+            tasks: waited,
         })
+    }
+
+    /// The program's own tasks at work that [which] picks, oldest first. A
+    /// task's tasks are its own business.
+    fn tasks(&self, which: impl Fn(&Record) -> bool) -> Vec<&Record> {
+        let mut tasks: Vec<&Record> = self
+            .records
+            .iter()
+            .filter(|(id, record)| {
+                !id.is_empty()
+                    && !id.contains('/')
+                    && record.state == ProgramState::Working
+                    && which(record)
+            })
+            .map(|(_, record)| record)
+            .collect();
+        tasks.sort_by_key(|record| record.began);
+        tasks
     }
 }
 
@@ -817,6 +931,7 @@ mod tests {
                 kind: Some(BlockedKind::Permission),
                 app: Some("claude".to_owned()),
                 msg: Some("Edit".to_owned()),
+                tasks: None,
             })
         );
         status.apply(
@@ -829,6 +944,123 @@ mod tests {
         );
         status.apply(report("state=clear"), start + Duration::from_secs(3));
         assert_eq!(status.summary(), None);
+    }
+
+    fn task(id: &str, title: &str) -> Report {
+        report(&format!(
+            "state=working:app=claude-code:id={id}:title={}",
+            b64(title)
+        ))
+    }
+
+    fn says(msg: &str) -> Report {
+        report(&format!("state=working:app=claude-code:msg={}", b64(msg)))
+    }
+
+    #[test]
+    fn a_program_waiting_for_its_tasks_says_how_many_and_what_the_oldest_is() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut status = ProgramStatus::default();
+        status.apply(report("state=working:app=claude-code"), at(0));
+        status.apply(task("b2", "Run the test suite"), at(1));
+        status.apply(task("a1", "Build the release"), at(2));
+        assert_eq!(status.summary().unwrap().tasks, None);
+
+        status.apply(says("2 shells still running"), at(3));
+        let summary = status.summary().unwrap();
+        assert_eq!(summary.state, ProgramState::Working);
+        assert_eq!(
+            summary.tasks,
+            Some(Tasks {
+                count: 2,
+                waits: true,
+                title: Some("Run the test suite".to_owned()),
+            })
+        );
+
+        status.apply(says("Reading the results"), at(4));
+        status.apply(task("a1", "Build the release"), at(5));
+        let summary = status.summary().unwrap();
+        assert_eq!(summary.msg.as_deref(), Some("Reading the results"));
+        assert_eq!(summary.tasks, None);
+    }
+
+    #[test]
+    fn a_task_nobody_waits_for_does_not_lend_its_title() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut status = ProgramStatus::default();
+        status.apply(report("state=working:app=claude-code"), at(0));
+        status.apply(task("srv", "Start dev server"), at(1));
+        status.apply(task("t1", "Run the test suite"), at(2));
+        status.apply(says("1 shell still running"), at(3));
+        assert_eq!(status.summary().unwrap().tasks.unwrap().title, None);
+
+        status.apply(report("state=clear:id=t1"), at(4));
+        status.apply(report("state=done:app=claude-code"), at(5));
+        status.apply(report("state=working:app=claude-code"), at(6));
+        status.apply(task("t2", "Lint"), at(7));
+        status.apply(says("1 shell still running"), at(8));
+        assert_eq!(
+            status.summary().unwrap().tasks.unwrap().title.as_deref(),
+            Some("Lint")
+        );
+    }
+
+    #[test]
+    fn a_server_left_running_is_not_the_program_at_work() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut status = ProgramStatus::default();
+        status.apply(report("state=working:app=claude-code"), at(0));
+        status.apply(task("srv", "Start dev server"), at(1));
+        status.apply(report("state=done:app=claude-code"), at(2));
+        assert_eq!(status.summary().unwrap().state, ProgramState::Done);
+
+        status.seen();
+        let left = Summary {
+            state: ProgramState::Idle,
+            kind: None,
+            app: Some("claude-code".to_owned()),
+            msg: None,
+            tasks: Some(Tasks {
+                count: 1,
+                waits: false,
+                title: Some("Start dev server".to_owned()),
+            }),
+        };
+        assert_eq!(status.summary(), Some(left));
+
+        status.apply(report("state=working:app=claude-code"), at(3));
+        assert_eq!(status.summary().unwrap().state, ProgramState::Working);
+        status.apply(report("state=clear:id=srv"), at(4));
+        status.apply(report("state=done:app=claude-code"), at(5));
+        status.seen();
+        assert!(!status.reporting());
+    }
+
+    #[test]
+    fn a_task_at_work_with_nothing_said_above_it_is_work() {
+        let mut status = ProgramStatus::default();
+        status.apply(report("state=working:id=agent:app=crew"), Instant::now());
+        let summary = status.summary().unwrap();
+        assert_eq!(summary.state, ProgramState::Working);
+        assert_eq!(summary.tasks, None);
+    }
+
+    #[test]
+    fn only_a_count_of_what_is_still_running_is_waiting() {
+        assert_eq!(waited_tasks("1 shell still running"), Some(1));
+        assert_eq!(waited_tasks("2 shells, 1 MCP task still running"), Some(3));
+        for work in [
+            "Checking 3 pods are still running",
+            "0 shells still running",
+            "still running",
+            "2 shells",
+        ] {
+            assert_eq!(waited_tasks(work), None, "{work}");
+        }
     }
 
     #[test]
