@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.25.0 - 2026-12-22
 
 - A program that only waits for its background tasks says so. Claude Code lists each task with a title over OSC 7501; the status line's seventh field and the activity's `program` in presence now carry how many it waits for and what the oldest is about, next to the message older apps show.
 - A server or a watcher an agent leaves running after its turn no longer makes the session read as working once the finished turn has been seen: the agent is idle, with that task.
