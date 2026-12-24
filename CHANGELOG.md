@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.26.0 - unreleased
+## 0.26.0 - 2026-12-24
 
 - An attached client is told which program has the terminal, with `OSC 5387;termphin-program;<name>` on every attach and change: empty for the shell, and followed by `;agent` when the program reported itself over OSC 7501, which reaches through `ssh` and out of a wrapper script. In tmux it is the program in the active pane. The app uses it to pick the keyboard and to keep shell suggestions out of other programs.
 
