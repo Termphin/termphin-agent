@@ -947,6 +947,8 @@ struct MasterState {
     watchers: Mutex<crate::relay::Watchers>,
     /// What the session is doing, as last worked out by `track_activity`.
     activity: Mutex<Option<crate::Activity>>,
+    /// The program in front, as the attached clients were last told.
+    front: Mutex<crate::FrontProgram>,
     /// The command and the count of its writes when it last went quiet
     /// asking something - waiting for the user until it writes again.
     went_quiet: Mutex<Option<(i32, u64)>>,
@@ -962,6 +964,10 @@ impl MasterState {
     ) -> io::Result<()> {
         let mut history = self.history.lock().expect("history mutex poisoned");
         channel.send(FRAME_OUTPUT, &crate::master_version_marker())?;
+        channel.send(
+            FRAME_OUTPUT,
+            &self.front.lock().expect("front mutex poisoned").marker(),
+        )?;
         if replay {
             for chunk in history.snapshot_for(client_rows).chunks(REPLAY_CHUNK_SIZE) {
                 channel.send(FRAME_OUTPUT, chunk)?;
@@ -1220,6 +1226,11 @@ impl MasterState {
                     if report.state == Some(crate::status::ProgramState::Idle) {
                         self.note_agent_at_rest();
                     }
+                    self.front.lock().expect("front mutex poisoned").reported(
+                        self.agent_root().and_then(|root| i32::try_from(root).ok()),
+                        std::time::Instant::now(),
+                        &report,
+                    );
                     let event = self
                         .status
                         .lock()
@@ -1234,6 +1245,8 @@ impl MasterState {
         if changed {
             self.quiet.lock().expect("quiet mutex poisoned").notified();
             self.refresh_activity();
+            let foreground = self.agent_root().and_then(|root| i32::try_from(root).ok());
+            self.track_front(foreground, false);
         }
     }
 
@@ -1412,7 +1425,37 @@ impl MasterState {
                 self.broadcast_output(&quiet.sequence());
             }
         }
+        self.track_front(foreground, true);
         self.track_activity(foreground.unwrap_or(0), writes, now);
+    }
+
+    /// Tells the attached clients when another program took the terminal,
+    /// or the shell got it back, between two sequences of the output.
+    fn track_front(&self, foreground: Option<i32>, again: bool) {
+        let asks = self.front.lock().expect("front mutex poisoned").asks_name(
+            foreground,
+            std::time::Instant::now(),
+            again,
+        );
+        let name = foreground.filter(|_| asks).map(command_name);
+        if !self
+            .history
+            .lock()
+            .expect("history mutex poisoned")
+            .between_sequences()
+        {
+            return;
+        }
+        let marker = {
+            let mut front = self.front.lock().expect("front mutex poisoned");
+            if let Some(name) = name {
+                front.named(foreground, name.as_deref());
+            }
+            front.news()
+        };
+        if let Some(marker) = marker {
+            self.broadcast_output(&marker);
+        }
     }
 
     /// Works out what the session is doing and reports it when that changed,
@@ -1873,6 +1916,7 @@ pub(crate) fn run_as_master(mut args: impl Iterator<Item = String>) -> io::Resul
         quiet_announced: Mutex::new(crate::relay::QuietAnnounced::default()),
         watchers: Mutex::new(crate::relay::Watchers::default()),
         activity: Mutex::new(None),
+        front: Mutex::default(),
         went_quiet: Mutex::new(None),
         pseudo_console: Mutex::new(pseudo_console),
         pty_write: Mutex::new(pty_write),

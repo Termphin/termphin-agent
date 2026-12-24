@@ -172,6 +172,12 @@ master replays instead; `--replay` alongside is what makes that fallback a
 full scrollback. Resume is Unix only. ConPTY re-renders output on Windows, so
 the offsets would not match, and the flag is ignored there.
 
+A client is told which program has the terminal with
+`ESC ] 5387;termphin-program;<name> BEL`, on every attach and whenever it
+changes. The name is empty for the shell, and the active pane's in tmux.
+`;agent` follows it when the program reported its status over `OSC 7501`, as AI
+agents do, which also names one behind `ssh` or a wrapper script.
+
 On attach the master also briefly changes the PTY height while the alternate
 screen is active. That buffer has no scrollback to reconstruct, so the
 resulting SIGWINCH is what makes a full-screen application repaint its current
