@@ -108,17 +108,23 @@ fn terminal_waits_for_keys(state: &MasterState) -> bool {
 /// has neither, and the notification then just says a command finished.
 #[cfg(not(target_os = "macos"))]
 fn command_name(group: i32) -> Option<String> {
-    let line = fs::read(format!("/proc/{group}/cmdline")).unwrap_or_default();
-    let argv = line
-        .split(|&byte| byte == 0)
-        .filter(|part| !part.is_empty())
-        .map(|part| String::from_utf8_lossy(part).into_owned())
-        .collect::<Vec<_>>();
-    crate::relay::command_label(&argv).or_else(|| {
+    crate::relay::command_label(&process_argv(group)).or_else(|| {
         let name = fs::read_to_string(format!("/proc/{group}/comm")).ok()?;
         let name = name.trim();
         (!name.is_empty()).then(|| name.to_owned())
     })
+}
+
+/// The arguments process [pid] was started with; empty when they cannot be
+/// read.
+#[cfg(not(target_os = "macos"))]
+fn process_argv(pid: i32) -> Vec<String> {
+    fs::read(format!("/proc/{pid}/cmdline"))
+        .unwrap_or_default()
+        .split(|&byte| byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect()
 }
 
 /// How a notification names the command leading process group [group]:
@@ -126,7 +132,17 @@ fn command_name(group: i32) -> Option<String> {
 /// [`crate::relay::command_label`].
 #[cfg(target_os = "macos")]
 fn command_name(group: i32) -> Option<String> {
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, group];
+    crate::relay::command_label(&process_argv(group))
+}
+
+#[cfg(target_os = "macos")]
+fn process_argv(pid: i32) -> Vec<String> {
+    process_arguments(pid).unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+fn process_arguments(pid: i32) -> Option<Vec<String>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size: libc::size_t = 0;
     let probed = unsafe {
         libc::sysctl(
@@ -156,7 +172,143 @@ fn command_name(group: i32) -> Option<String> {
         return None;
     }
     buffer.truncate(size);
-    crate::relay::command_label(&procargs_argv(&buffer)?)
+    procargs_argv(&buffer)
+}
+
+/// How long tmux gets to answer [`tmux_command`]; it takes milliseconds.
+const TMUX_PATIENCE: Duration = Duration::from_millis(500);
+
+/// The command in the pane that process group [group] shows, when it is a
+/// tmux client: tmux has the terminal then, and whoever is typed at is the
+/// program in its active pane. Empty for a pane at its shell. `None` when it
+/// is not tmux, or tmux does not say.
+fn tmux_command(group: i32) -> Option<String> {
+    let argv = process_argv(group);
+    let server = tmux_server(&argv)?;
+    let mut command = std::process::Command::new(process_file(group, &argv[0]));
+    command
+        .args(server)
+        .args(["list-clients", "-F", "#{client_pid} #{pane_pid}"]);
+    if let Some(directory) = process_variable(group, "TMUX_TMPDIR") {
+        command.env("TMUX_TMPDIR", directory);
+    }
+    let shown = answer_within(&mut command, TMUX_PATIENCE)?;
+    let pane = tmux_pane(&shown, group)?;
+    let front = foreground_group(pane)?;
+    if front == pane && command_name(front).as_deref().is_none_or(is_login_shell) {
+        return Some(String::new());
+    }
+    command_name(front)
+}
+
+fn is_login_shell(name: &str) -> bool {
+    crate::is_shell(name.trim_start_matches('-'))
+}
+
+/// The options that say which server the tmux client started with [argv]
+/// talks to, or `None` when [argv] is not tmux.
+fn tmux_server(argv: &[String]) -> Option<Vec<String>> {
+    let (program, arguments) = argv.split_first()?;
+    if program.rsplit('/').next() != Some("tmux") {
+        return None;
+    }
+    let mut server = Vec::new();
+    let mut arguments = arguments.iter();
+    while let Some(argument) = arguments.next() {
+        let Some(flags) = argument.strip_prefix('-') else {
+            break;
+        };
+        let Some(at) = flags.find(['L', 'S', 'c', 'f', 'T']) else {
+            continue;
+        };
+        let (option, value) = flags[at..].split_at(1);
+        let value = if value.is_empty() {
+            arguments.next()?.clone()
+        } else {
+            value.to_owned()
+        };
+        if matches!(option, "L" | "S") {
+            server.extend([format!("-{option}"), value]);
+        }
+    }
+    Some(server)
+}
+
+/// The pane client [client] shows, out of tmux's `client_pid pane_pid`
+/// lines.
+fn tmux_pane(clients: &str, client: i32) -> Option<i32> {
+    clients.lines().find_map(|line| {
+        let (pid, pane) = line.split_once(' ')?;
+        (pid.parse() == Ok(client)).then(|| pane.trim().parse().ok())?
+    })
+}
+
+/// The file process [pid] runs where the system shows it, else [name] as it
+/// was started, to be found on the path.
+fn process_file(pid: i32, name: &str) -> PathBuf {
+    fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .filter(|file| file.exists())
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// An environment variable process [pid] started with, on Linux.
+fn process_variable(pid: i32, name: &str) -> Option<String> {
+    let environment = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    environment.split(|&byte| byte == 0).find_map(|entry| {
+        let entry = std::str::from_utf8(entry).ok()?;
+        entry
+            .strip_prefix(name)?
+            .strip_prefix('=')
+            .map(str::to_owned)
+    })
+}
+
+/// The process group in front on the terminal process [pid] is on.
+fn foreground_group(pid: i32) -> Option<i32> {
+    let group = if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+        let after = &stat[stat.rfind(')')? + 1..];
+        after.split_whitespace().nth(5)?.parse().ok()?
+    } else {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "tpgid=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .ok()?
+    };
+    (group > 0).then_some(group)
+}
+
+/// What [command] prints, or `None` when it fails or takes longer than
+/// [patience]: it is ended then, as a server that hangs must not take the
+/// session with it.
+fn answer_within(command: &mut std::process::Command, patience: Duration) -> Option<String> {
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let until = std::time::Instant::now() + patience;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let mut text = String::new();
+    child.stdout.take()?.read_to_string(&mut text).ok()?;
+    status.success().then_some(text)
 }
 
 /// The arguments in a `KERN_PROCARGS2` buffer: the argument count as a
@@ -593,6 +745,7 @@ fn master_process(name: String, size: libc::winsize, ready_fd: RawFd, restore: R
             away: Mutex::new(HashSet::new()),
             devices: Mutex::new(HashMap::new()),
             activity: Mutex::new(None),
+            front: Mutex::default(),
             went_quiet: Mutex::new(None),
             history: Mutex::new(history),
             notifications: Mutex::new(crate::relay::NotificationScanner::default()),
@@ -907,6 +1060,8 @@ struct MasterState {
     devices: Mutex<HashMap<u64, String>>,
     /// What the session is doing, as last worked out by `track_activity`.
     activity: Mutex<Option<crate::Activity>>,
+    /// The program in front, as the attached clients were last told.
+    front: Mutex<crate::FrontProgram>,
     /// The program that last went quiet and how much output there was then;
     /// still that program with no output since means it is waiting.
     went_quiet: Mutex<Option<(i32, u64)>>,
@@ -992,6 +1147,10 @@ impl MasterState {
         // reader hostage.
         let mut history = self.history.lock().expect("history mutex poisoned");
         channel.send(FRAME_OUTPUT, &crate::master_version_marker())?;
+        channel.send(
+            FRAME_OUTPUT,
+            &self.front.lock().expect("front mutex poisoned").marker(),
+        )?;
         let missed = resume.and_then(|position| history.output().since(position));
         if let Some(missed) = missed {
             for chunk in missed.chunks(REPLAY_CHUNK_SIZE) {
@@ -1260,6 +1419,12 @@ impl MasterState {
                     if report.state == Some(crate::status::ProgramState::Idle) {
                         self.note_agent_at_rest();
                     }
+                    let front = self.agent_root().and_then(|root| i32::try_from(root).ok());
+                    self.front.lock().expect("front mutex poisoned").reported(
+                        front,
+                        std::time::Instant::now(),
+                        &report,
+                    );
                     let event = self
                         .status
                         .lock()
@@ -1458,7 +1623,44 @@ impl MasterState {
                 self.broadcast_output(&quiet.sequence());
             }
         }
+        self.track_front(group, true);
         self.track_activity(group, writes, std::time::Instant::now());
+    }
+
+    /// Tells the attached clients when another program took the terminal,
+    /// or the shell got it back. The marker goes into the output, so it
+    /// waits for a place between two sequences of the program's own. With
+    /// nobody there the name is not looked up [`again`]: in tmux that takes
+    /// asking its server.
+    fn track_front(&self, group: i32, again: bool) {
+        let group = (group > 0 && group != self.shell_pid).then_some(group);
+        let again = again && self.present(&self.clients.lock().expect("clients mutex poisoned"));
+        let asks = self.front.lock().expect("front mutex poisoned").asks_name(
+            group,
+            std::time::Instant::now(),
+            again,
+        );
+        let name = group
+            .filter(|_| asks)
+            .map(|group| tmux_command(group).or_else(|| command_name(group)));
+        if !self
+            .history
+            .lock()
+            .expect("history mutex poisoned")
+            .between_sequences()
+        {
+            return;
+        }
+        let marker = {
+            let mut front = self.front.lock().expect("front mutex poisoned");
+            if let Some(name) = name {
+                front.named(group, name.as_deref());
+            }
+            front.news()
+        };
+        if let Some(marker) = marker {
+            self.broadcast_output(&marker);
+        }
     }
 
     /// Works out what the session is doing and reports it when that changed,
@@ -1524,6 +1726,7 @@ impl MasterState {
         }
         let fd = self.pty.lock().expect("pty mutex poisoned").as_raw_fd();
         let group = unsafe { libc::tcgetpgrp(fd) };
+        self.track_front(group, false);
         if group <= 0 || group == self.shell_pid {
             return;
         }
@@ -2661,6 +2864,7 @@ pub(crate) fn resume_master(args: Vec<String>) -> io::Result<()> {
         away: Mutex::new(HashSet::new()),
         devices: Mutex::new(HashMap::new()),
         activity: Mutex::new(None),
+        front: Mutex::default(),
         went_quiet: Mutex::new(None),
         history: Mutex::new(history),
         notifications: Mutex::new(crate::relay::NotificationScanner::default()),
@@ -2699,6 +2903,59 @@ fn close_fd(fd: RawFd) {
 
 #[cfg(test)]
 mod tests {
+    fn argv(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_tmux_client_is_asked_about_on_its_own_server() {
+        for (line, server) in [
+            ("tmux", Some("")),
+            ("/usr/bin/tmux attach -t main", Some("")),
+            ("tmux -L work new -s a", Some("-L work")),
+            ("tmux -2u -S/tmp/s -f conf attach", Some("-S /tmp/s")),
+            ("tmux -2Lwork attach -L no", Some("-L work")),
+            ("tmuxinator start", None),
+            ("vim tmux", None),
+        ] {
+            assert_eq!(
+                tmux_server(&argv(line)).map(|server| server.join(" ")),
+                server.map(str::to_owned),
+                "{line}"
+            );
+        }
+        assert_eq!(tmux_server(&[]), None);
+    }
+
+    #[test]
+    fn a_tmux_client_shows_its_own_pane() {
+        let clients = "12 100\n7 200\n";
+        assert_eq!(tmux_pane(clients, 7), Some(200));
+        assert_eq!(tmux_pane(clients, 1), None);
+        assert_eq!(tmux_pane("7 \n", 7), None);
+    }
+
+    #[test]
+    fn a_command_that_hangs_is_ended() {
+        let quick = Duration::from_millis(50);
+        let mut echo = std::process::Command::new("echo");
+        assert_eq!(
+            answer_within(echo.arg("hi"), Duration::from_secs(5)).as_deref(),
+            Some("hi\n")
+        );
+        let begun = std::time::Instant::now();
+        let mut sleep = std::process::Command::new("sleep");
+        assert_eq!(answer_within(sleep.arg("5"), quick), None);
+        assert!(begun.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            answer_within(
+                &mut std::process::Command::new("false"),
+                Duration::from_secs(5)
+            ),
+            None
+        );
+    }
+
     #[test]
     fn macos_process_arguments_are_read_past_the_path_and_padding() {
         let mut buffer = 3_i32.to_ne_bytes().to_vec();

@@ -629,6 +629,8 @@ pub(crate) fn app_name(app: &str) -> String {
         "kiro" | "kiro-cli" => "Kiro".to_owned(),
         "vibe" | "mistral-vibe" => "Mistral Vibe".to_owned(),
         "antigravity" | "antigravity-cli" | "agy" => "Antigravity".to_owned(),
+        "aider" => "Aider".to_owned(),
+        "cursor-agent" => "Cursor".to_owned(),
         _ => app.to_owned(),
     }
 }

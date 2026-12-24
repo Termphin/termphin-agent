@@ -1575,6 +1575,149 @@ pub(crate) fn master_version_marker() -> Vec<u8> {
     .into_bytes()
 }
 
+/// How long a program has to hold the terminal before clients are told of
+/// it, so one that only passes through - `ls`, a prompt's helper - is not
+/// news.
+const FRONT_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// The longest name [`FrontProgram`] passes on.
+const FRONT_NAME_MAX: usize = 64;
+
+/// Which program has the terminal, for the app: it types for Claude Code
+/// with a keyboard that suggests words and for a shell with one that does
+/// not, and offers no shell commands at a Python prompt.
+///
+/// A program is known by its command line, and an agent also by what it says
+/// about itself over OSC 7501, which reaches further: through `ssh`, out of
+/// a script with a name of its own, and from an agent nobody has heard of.
+///
+/// Clients are told with [`program_marker`] when it changes, and which one
+/// it is now when they attach.
+#[derive(Debug, Default)]
+pub(crate) struct FrontProgram {
+    group: Option<i32>,
+    since: Option<std::time::Instant>,
+    settled: bool,
+    name: Option<String>,
+    /// The agent that reported itself while this group had the terminal,
+    /// with the name it gave, until it says it is gone. Kept here rather than
+    /// read from the status records, which forget a finished turn as soon as
+    /// the user types.
+    agent: Option<Option<String>>,
+    told: (String, bool),
+}
+
+impl FrontProgram {
+    fn enter(&mut self, group: Option<i32>, now: std::time::Instant) {
+        if group != self.group || self.since.is_none() {
+            self.group = group;
+            self.since = Some(now);
+            self.settled = false;
+            self.name = None;
+            self.agent = None;
+        }
+    }
+
+    /// Takes in that [`group`] leads the terminal, `None` for the shell
+    /// itself, and returns whether its name is to be looked up: once it has
+    /// settled, and whenever [`again`] asks, since a program can turn into
+    /// another in place.
+    pub(crate) fn asks_name(
+        &mut self,
+        group: Option<i32>,
+        now: std::time::Instant,
+        again: bool,
+    ) -> bool {
+        self.enter(group, now);
+        let since = self.since.unwrap_or(now);
+        group.is_some()
+            && if self.settled {
+                again
+            } else {
+                now.saturating_duration_since(since) >= FRONT_SETTLE
+            }
+    }
+
+    /// The name [`Self::asks_name`] asked for.
+    pub(crate) fn named(&mut self, group: Option<i32>, name: Option<&str>) {
+        if group == self.group {
+            self.settled = true;
+            self.name = name.map(front_name);
+        }
+    }
+
+    /// Takes in what the program in front, led by [`group`], reported about
+    /// itself. Hooks do not count: they come from any agent in the session,
+    /// one in another pane of tmux too. Neither does a shell.
+    pub(crate) fn reported(
+        &mut self,
+        group: Option<i32>,
+        now: std::time::Instant,
+        report: &crate::status::Report,
+    ) {
+        self.enter(group, now);
+        if group.is_none() || !report.id.is_empty() {
+            return;
+        }
+        if report.state.is_none() {
+            self.agent = None;
+        } else if !report.app.as_deref().is_some_and(is_shell) {
+            let before = self.agent.take().flatten();
+            self.agent = Some(report.app.as_deref().map(front_name).or(before));
+        }
+    }
+
+    /// The marker to send when what clients were last told is no longer so.
+    pub(crate) fn news(&mut self) -> Option<Vec<u8>> {
+        let now = match (self.group, &self.agent) {
+            (None, _) => (String::new(), false),
+            (Some(_), Some(app)) => (
+                app.clone()
+                    .or_else(|| self.name.clone())
+                    .unwrap_or_default(),
+                true,
+            ),
+            (Some(_), None) if !self.settled => return None,
+            (Some(_), None) => (self.name.clone().unwrap_or_default(), false),
+        };
+        if now == self.told {
+            return None;
+        }
+        self.told = now;
+        Some(self.marker())
+    }
+
+    /// What a client that attaches now is told.
+    pub(crate) fn marker(&self) -> Vec<u8> {
+        program_marker(&self.told.0, self.told.1)
+    }
+}
+
+fn is_shell(app: &str) -> bool {
+    matches!(
+        app,
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "ash" | "tcsh" | "nu" | "pwsh"
+    )
+}
+
+/// [`name`] with nothing in it that could end the marker or a field of it
+/// early.
+fn front_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii() && !c.is_ascii_control() && *c != ';')
+        .take(FRONT_NAME_MAX)
+        .collect()
+}
+
+/// `OSC 5387 ; termphin-program ; <name>`: the program that has the
+/// terminal, named the way notifications name it - never what follows its
+/// first option - and empty for the shell. `;agent` after it says the
+/// program reported itself over OSC 7501, as AI agents do.
+fn program_marker(name: &str, agent: bool) -> Vec<u8> {
+    let agent = if agent { ";agent" } else { "" };
+    format!("\x1b]5387;termphin-program;{name}{agent}\x07").into_bytes()
+}
+
 /// Rows above the cursor [`History::screen_line`] looks through for the last
 /// line a command wrote.
 const WRITTEN_ROWS: u16 = 3;
@@ -1590,6 +1733,8 @@ pub(crate) struct History {
     /// and counts that row as its own when it redraws after a resize.
     reached: u16,
     scan: Scan,
+    /// Whether the output ends on a whole UTF-8 character.
+    whole: bool,
     #[cfg(unix)]
     unsaved: bool,
     #[cfg(unix)]
@@ -1610,6 +1755,7 @@ impl History {
             restored: false,
             reached: 0,
             scan: Scan::default(),
+            whole: true,
             #[cfg(unix)]
             unsaved: true,
             #[cfg(unix)]
@@ -1692,6 +1838,9 @@ impl History {
     /// Feeds [`data`] to the parser, looking at the cursor after every
     /// piece that can move it down or erase below it, to keep [`Self::reached`].
     fn process(&mut self, data: &[u8]) {
+        if !data.is_empty() {
+            self.whole = ends_whole(data);
+        }
         let mut start = 0;
         for (index, &byte) in data.iter().enumerate() {
             let (scan, look) = self.scan.step(byte);
@@ -1712,6 +1861,12 @@ impl History {
         if start < data.len() {
             self.parser.process(&data[start..]);
         }
+    }
+
+    /// Whether the output so far ends between two characters or sequences,
+    /// where something can be written into it without tearing one.
+    pub(crate) fn between_sequences(&self) -> bool {
+        self.scan == Scan::Ground && self.whole
     }
 
     /// The last row of the primary screen with text on it, or the cursor's
@@ -1973,6 +2128,22 @@ fn absolute_row<C: vt100::Callbacks>(parser: &mut vt100::Parser<C>) -> usize {
     let depth = screen.scrollback();
     screen.set_scrollback(0);
     depth + usize::from(screen.cursor_position().0)
+}
+
+/// Whether [`data`] ends on a whole UTF-8 character, going by its last
+/// bytes. Bytes that are no UTF-8 at all have nothing to wait for.
+fn ends_whole(data: &[u8]) -> bool {
+    for (back, &byte) in data.iter().rev().take(4).enumerate() {
+        let length = match byte {
+            0x80..=0xbf => continue,
+            0xc0..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf7 => 4,
+            _ => return true,
+        };
+        return back + 1 >= length;
+    }
+    true
 }
 
 /// What [`History::process`] looks at the cursor for.
@@ -3518,5 +3689,160 @@ mod tests {
                 .trim_end(),
             "$"
         );
+    }
+
+    /// What a master does on each look at the terminal.
+    fn look(
+        front: &mut FrontProgram,
+        group: Option<i32>,
+        at: std::time::Instant,
+        again: bool,
+        name: &str,
+    ) -> Option<String> {
+        if front.asks_name(group, at, again) {
+            front.named(group, Some(name));
+        }
+        front
+            .news()
+            .map(|marker| String::from_utf8(marker).expect("a marker is text"))
+            .map(|marker| {
+                marker
+                    .strip_prefix("\x1b]5387;termphin-program;")
+                    .and_then(|rest| rest.strip_suffix('\x07'))
+                    .expect("a whole marker")
+                    .to_owned()
+            })
+    }
+
+    fn told(body: &str) -> crate::status::Report {
+        match crate::status::parse(body.as_bytes()) {
+            Some(crate::status::Sequence::Report(report)) => report,
+            other => panic!("no report: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_program_is_told_of_once_it_holds_the_terminal_for_a_moment() {
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut front = FrontProgram::default();
+        assert_eq!(front.marker(), b"\x1b]5387;termphin-program;\x07");
+        assert_eq!(look(&mut front, None, at(0), false, ""), None);
+        assert_eq!(look(&mut front, Some(7), at(10), false, "claude"), None);
+        assert_eq!(
+            look(&mut front, Some(7), at(400), false, "claude").as_deref(),
+            Some("claude")
+        );
+        assert_eq!(front.marker(), b"\x1b]5387;termphin-program;claude\x07");
+        assert!(!front.asks_name(Some(7), at(500), false), "asked again");
+        assert_eq!(look(&mut front, Some(7), at(900), true, "claude"), None);
+        assert_eq!(
+            look(&mut front, Some(7), at(950), true, "vim").as_deref(),
+            Some("vim")
+        );
+        assert_eq!(
+            look(&mut front, None, at(1000), false, "").as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn a_program_that_only_passes_through_is_not_news() {
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut front = FrontProgram::default();
+        for (group, ms) in [(Some(7), 0), (Some(8), 250), (Some(8), 500), (None, 510)] {
+            assert_eq!(look(&mut front, group, at(ms), false, "ls"), None);
+        }
+    }
+
+    #[test]
+    fn an_agent_that_reports_itself_is_known_at_once_and_behind_ssh() {
+        let start = std::time::Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut front = FrontProgram::default();
+        look(&mut front, Some(7), at(0), false, "ssh web");
+        look(&mut front, Some(7), at(400), false, "ssh web");
+
+        front.reported(Some(7), at(500), &told("state=idle:app=claude-code"));
+        assert_eq!(
+            look(&mut front, Some(7), at(500), false, "ssh web").as_deref(),
+            Some("claude-code;agent")
+        );
+        for body in [
+            "state=done:app=claude-code",
+            "state=working",
+            "id=x:state=clear",
+        ] {
+            front.reported(Some(7), at(600), &told(body));
+            assert_eq!(look(&mut front, Some(7), at(3000), true, "ssh web"), None);
+        }
+        front.reported(Some(7), at(4000), &told("state=clear"));
+        assert_eq!(
+            look(&mut front, Some(7), at(4000), false, "ssh web").as_deref(),
+            Some("ssh web")
+        );
+
+        front.reported(Some(9), at(5000), &told("state=idle:app=new-one"));
+        assert_eq!(
+            look(&mut front, Some(9), at(5000), false, "run.sh").as_deref(),
+            Some("new-one;agent"),
+            "before it settled"
+        );
+        assert_eq!(
+            look(&mut front, None, at(5100), false, "").as_deref(),
+            Some("")
+        );
+        assert_eq!(look(&mut front, Some(9), at(5200), false, "run.sh"), None);
+    }
+
+    #[test]
+    fn a_hook_a_shell_and_a_job_in_the_background_are_no_agent_in_front() {
+        let start = std::time::Instant::now();
+        let later = start + FRONT_SETTLE;
+        let mut front = FrontProgram::default();
+        look(&mut front, None, start, false, "");
+        front.reported(None, start, &told("state=working:app=claude-code"));
+        assert_eq!(look(&mut front, None, start, true, ""), None);
+
+        look(&mut front, Some(7), start, false, "tmux");
+        front.reported(Some(7), start, &told("id=hook:state=done:app=claude-code"));
+        front.reported(Some(7), start, &told("state=working:app=zsh"));
+        assert_eq!(
+            look(&mut front, Some(7), later, false, "tmux").as_deref(),
+            Some("tmux")
+        );
+    }
+
+    #[test]
+    fn a_program_name_cannot_end_its_marker() {
+        let start = std::time::Instant::now();
+        let mut front = FrontProgram::default();
+        let odd = format!("a\x07\x1b]b;\n\u{105}{}", "x".repeat(200));
+        look(&mut front, Some(7), start, false, &odd);
+        let name = look(&mut front, Some(7), start + FRONT_SETTLE, false, &odd).expect("news");
+        assert!(name.starts_with("a]bx"));
+        assert_eq!(name.len(), FRONT_NAME_MAX);
+    }
+
+    #[test]
+    fn output_is_only_added_to_between_two_sequences() {
+        let mut history = History::new(5, 20);
+        assert!(history.between_sequences());
+        for (piece, whole) in [
+            (&b"abc"[..], true),
+            (b"\x1b", false),
+            (b"[3", false),
+            (b"1m", true),
+            (b"\x1b]0;title", false),
+            (b"\x07", true),
+            (b"\xe2\x94", false),
+            (b"\x80", true),
+            (b"\xf0\x9f\x90\xac", true),
+            (b"", true),
+        ] {
+            history.push(piece);
+            assert_eq!(history.between_sequences(), whole, "after {piece:?}");
+        }
     }
 }
