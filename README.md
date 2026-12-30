@@ -178,6 +178,10 @@ changes. The name is empty for the shell, and the active pane's in tmux.
 `;agent` follows it when the program reported its status over `OSC 7501`, as AI
 agents do, which also names one behind `ssh` or a wrapper script.
 
+When the session is renamed its clients are told with
+`ESC ] 5388;termphin-name;<name> BEL`. The next attach has to ask for that
+name.
+
 On attach the master also briefly changes the PTY height while the alternate
 screen is active. That buffer has no scrollback to reconstruct, so the
 resulting SIGWINCH is what makes a full-screen application repaint its current

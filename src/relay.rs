@@ -244,6 +244,79 @@ pub(crate) struct Finished {
     pub(crate) line: Option<String>,
 }
 
+/// Whether [data], sent by a client, is only what a terminal answers by
+/// itself: where its cursor is, what it can do, its colours, or that its
+/// window gained or lost the focus. Nobody typed that - busybox's shell asks
+/// for the cursor's place at every prompt, and taking the answer for typing
+/// made each command look watched to its end.
+pub(crate) fn terminal_reply(data: &[u8]) -> bool {
+    let mut rest = data;
+    while !rest.is_empty() {
+        let Some(end) = reply_length(rest) else {
+            return false;
+        };
+        rest = &rest[end..];
+    }
+    !data.is_empty()
+}
+
+/// How long the terminal's own answer [data] starts with is, if it does.
+fn reply_length(data: &[u8]) -> Option<usize> {
+    match data {
+        [0x1b, b'[', body @ ..] => {
+            let end = body.iter().position(|byte| (0x40..=0x7e).contains(byte))?;
+            let parameters = &body[..end];
+            let private = matches!(parameters.first(), Some(b'?' | b'>' | b'='));
+            let answer = match body[end] {
+                b'R' => parameters.contains(&b';'),
+                b'c' | b'y' | b'u' => private,
+                b'n' | b't' => !parameters.is_empty(),
+                b'I' | b'O' => parameters.is_empty(),
+                _ => false,
+            };
+            answer.then_some(end + 3)
+        }
+        [0x1b, b']' | b'P', body @ ..] => {
+            let bell = body.iter().position(|&byte| byte == 0x07).map(|at| at + 3);
+            let terminator = body
+                .windows(2)
+                .position(|pair| pair == b"\x1b\\")
+                .map(|at| at + 4);
+            match (bell, terminator) {
+                (Some(bell), Some(terminator)) => Some(bell.min(terminator)),
+                (bell, terminator) => bell.or(terminator),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether [data], written to the terminal, puts any text on it, rather than
+/// only moving the cursor or switching modes. The line break and the mode
+/// changes that follow Enter come once the command already has the terminal,
+/// and a command that writes nothing else has no last line to quote.
+pub(crate) fn writes_text(data: &[u8]) -> bool {
+    let mut rest = data;
+    while let [first, tail @ ..] = rest {
+        rest = match (first, tail) {
+            (0x1b, [b'[', body @ ..]) => {
+                match body.iter().position(|byte| (0x40..=0x7e).contains(byte)) {
+                    Some(end) => &body[end + 1..],
+                    None => return false,
+                }
+            }
+            (0x1b, [b']' | b'P', ..]) => match reply_length(rest) {
+                Some(end) => &rest[end..],
+                None => return false,
+            },
+            (0x1b, [_, after @ ..]) => after,
+            (0x00..=0x20 | 0x7f, _) => tail,
+            _ => return true,
+        };
+    }
+    false
+}
+
 impl CommandWatch {
     /// Someone typed into the session.
     pub(crate) fn typed(&mut self, now: Instant) {
@@ -1029,6 +1102,57 @@ pub(crate) fn json_string(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_terminal_answers_by_itself_is_not_typing() {
+        for answer in [
+            &b"\x1b[12;1R"[..],
+            b"\x1b[?62;22c",
+            b"\x1b[>41;0;0c",
+            b"\x1b[?2026;2$y",
+            b"\x1b[?1u",
+            b"\x1b[0n",
+            b"\x1b[I",
+            b"\x1b[O",
+            b"\x1b]11;rgb:0909/0d0d/1111\x07",
+            b"\x1b]11;rgb:0909/0d0d/1111\x1b\\",
+            b"\x1bP1$r0m\x1b\\",
+            b"\x1b[12;1R\x1b[O",
+        ] {
+            assert!(terminal_reply(answer), "{answer:?}");
+        }
+        for typed in [
+            &b""[..],
+            b"a",
+            b"\r",
+            b"\x1b",
+            b"\x1b[A",
+            b"\x1bOP",
+            b"\x1b[15~",
+            b"\x1b[97;5u",
+            b"\x1b[<0;10;5M",
+            b"\x1b[200~paste\x1b[201~",
+            b"\x1b[12;1Rls",
+        ] {
+            assert!(!terminal_reply(typed), "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn a_command_that_writes_nothing_has_no_line_of_its_own() {
+        for silent in [
+            &b"\r\n"[..],
+            b"\x1b[?2004l\r\r\n",
+            b"\x1b[?25l\x1b[2J",
+            b"\x1b]0;sleep 60\x07",
+            b"\x1b7 \x1b8",
+        ] {
+            assert!(!writes_text(silent), "{silent:?}");
+        }
+        for text in [&b"done\r\n"[..], b"\x1b[32mok\x1b[0m", "ż".as_bytes()] {
+            assert!(writes_text(text), "{text:?}");
+        }
+    }
 
     #[test]
     fn program_status_sequences_are_kept_apart_even_in_pieces() {

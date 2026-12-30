@@ -38,8 +38,8 @@ use windows_sys::Win32::System::Console::{
     CONSOLE_SCREEN_BUFFER_INFO, COORD, ClosePseudoConsole, CreatePseudoConsole,
     ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleCP,
     GetConsoleMode, GetConsoleOutputCP, GetConsoleScreenBufferInfo, GetStdHandle, HPCON,
-    ResizePseudoConsole, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCP, SetConsoleCtrlHandler,
-    SetConsoleMode, SetConsoleOutputCP,
+    ReadConsoleW, ResizePseudoConsole, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCP,
+    SetConsoleCtrlHandler, SetConsoleMode, SetConsoleOutputCP,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -59,7 +59,7 @@ use windows_sys::Win32::System::Threading::{
     TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-use crate::win32_codec::{CWD_PROMPT_HOOK, Win32InputDecoder, base64_utf16le};
+use crate::win32_codec::{CWD_PROMPT_HOOK, Utf16Input, Win32InputDecoder, base64_utf16le};
 use crate::{
     CLIENT_WRITE_TIMEOUT, CONTROL_JOIN, CONTROL_TAKE, ClientQueue, DetachKey, Ending, FRAME_ATTACH,
     FRAME_CONTROL, FRAME_CONTROL_STATE, FRAME_DEVICE, FRAME_DEVICE_CONTROL, FRAME_ERROR,
@@ -949,6 +949,8 @@ struct MasterState {
     activity: Mutex<Option<crate::Activity>>,
     /// The program in front, as the attached clients were last told.
     front: Mutex<crate::FrontProgram>,
+    /// The name a rename gave the session, until its clients are told.
+    renamed: Mutex<Option<String>>,
     /// The command and the count of its writes when it last went quiet
     /// asking something - waiting for the user until it writes again.
     went_quiet: Mutex<Option<(i32, u64)>>,
@@ -1200,12 +1202,14 @@ impl MasterState {
             }
             Typed::Write(None) => {}
         }
-        self.commands
-            .lock()
-            .expect("commands mutex poisoned")
-            .typed(std::time::Instant::now());
-        self.quiet.lock().expect("quiet mutex poisoned").typed();
-        self.status_seen();
+        if !crate::relay::terminal_reply(data) {
+            self.commands
+                .lock()
+                .expect("commands mutex poisoned")
+                .typed(std::time::Instant::now());
+            self.quiet.lock().expect("quiet mutex poisoned").typed();
+            self.status_seen();
+        }
         self.write_input(data)
     }
 
@@ -1446,6 +1450,10 @@ impl MasterState {
         {
             return;
         }
+        let renamed = self.renamed.lock().expect("renamed mutex poisoned").take();
+        if let Some(name) = renamed {
+            self.broadcast_output(&crate::name_marker(&name));
+        }
         let marker = {
             let mut front = self.front.lock().expect("front mutex poisoned");
             if let Some(name) = name {
@@ -1525,6 +1533,9 @@ impl MasterState {
             return;
         };
         self.program_writes.fetch_add(1, Ordering::SeqCst);
+        if !crate::relay::writes_text(data) {
+            return;
+        }
         let line = self
             .history
             .lock()
@@ -1668,6 +1679,7 @@ impl MasterState {
         std::fs::rename(&*directory, &destination)?;
         *directory = destination;
         *self.name.lock().expect("name mutex poisoned") = new_name.to_owned();
+        *self.renamed.lock().expect("renamed mutex poisoned") = Some(new_name.to_owned());
         if let Some(handle) = self
             .pending_listener
             .lock()
@@ -1917,6 +1929,7 @@ pub(crate) fn run_as_master(mut args: impl Iterator<Item = String>) -> io::Resul
         watchers: Mutex::new(crate::relay::Watchers::default()),
         activity: Mutex::new(None),
         front: Mutex::default(),
+        renamed: Mutex::default(),
         went_quiet: Mutex::new(None),
         pseudo_console: Mutex::new(pseudo_console),
         pty_write: Mutex::new(pty_write),
@@ -2511,9 +2524,8 @@ fn bridge_terminal(
     // Never joined: the process exits once the output loop below finishes,
     // taking a still-blocked `ReadFile` on stdin down with it.
     thread::spawn(move || {
-        let stdin = StdinHandle(unsafe { GetStdHandle(STD_INPUT_HANDLE) });
         relay_input(
-            stdin,
+            StdinHandle::open(),
             &mut &*input_pipe,
             detach_key.as_mut(),
             &input_tolerated,
@@ -2588,16 +2600,65 @@ fn bridge_terminal(
     }
 }
 
-/// The attach client's standard input, read with `ReadFile` so a pipe from
-/// the app and a console both work.
-struct StdinHandle(HANDLE);
+/// The attach client's standard input: a pipe from the app, read as it
+/// comes, or a console. A console is read in UTF-16 with `ReadConsoleW`:
+/// `ReadFile` turns each half of an emoji into UTF-8 by itself, which leaves
+/// two replacement characters.
+struct StdinHandle {
+    handle: HANDLE,
+    console: Option<Utf16Input>,
+}
+
+impl StdinHandle {
+    fn open() -> Self {
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let mut mode = 0u32;
+        let console = win_bool(unsafe { GetConsoleMode(handle, &mut mode) });
+        Self {
+            handle,
+            console: console.then(Utf16Input::default),
+        }
+    }
+
+    fn read_console(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut units = [0u16; 2048];
+        let room = (buffer.len() / 3).saturating_sub(1).min(units.len());
+        loop {
+            let mut read = 0u32;
+            let ok = unsafe {
+                ReadConsoleW(
+                    self.handle,
+                    units.as_mut_ptr().cast(),
+                    room as u32,
+                    &mut read,
+                    std::ptr::null(),
+                )
+            };
+            if !win_bool(ok) {
+                return Err(io::Error::last_os_error());
+            }
+            if read == 0 {
+                return Ok(0);
+            }
+            let input = self.console.get_or_insert_default();
+            let text = input.feed(&units[..read as usize]);
+            if !text.is_empty() {
+                buffer[..text.len()].copy_from_slice(&text);
+                return Ok(text.len());
+            }
+        }
+    }
+}
 
 impl Read for StdinHandle {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.console.is_some() {
+            return self.read_console(buffer);
+        }
         let mut read = 0u32;
         let ok = unsafe {
             ReadFile(
-                self.0,
+                self.handle,
                 buffer.as_mut_ptr(),
                 buffer.len() as u32,
                 &mut read,

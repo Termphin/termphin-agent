@@ -13,6 +13,9 @@ const VK_BACK: u32 = 0x08;
 /// `VK_ESCAPE`, the Escape key's virtual-key code.
 const VK_ESCAPE: u32 = 0x1B;
 
+/// `VK_MENU`, the Alt key's virtual-key code.
+const VK_MENU: u32 = 0x12;
+
 /// Either Ctrl key in a key event's control-key state.
 const CTRL_PRESSED: u32 = 0x0004 | 0x0008;
 
@@ -72,6 +75,10 @@ impl Win32InputDecoder {
     /// `0x08`, and handing `0x08` on makes the inner ConPTY read it as
     /// Ctrl+Backspace - which PSReadLine binds to deleting the whole word.
     /// So Backspace goes on as DEL again, and Ctrl+Backspace as `0x08`.
+    ///
+    /// A character the server's keyboard layout has no key for - the euro
+    /// sign, an en dash, an arrow, an emoji - comes as Alt held over its
+    /// numeric code, and is carried by the release of Alt alone.
     fn decode_body(&mut self, body: &[u8]) -> Option<Vec<u8>> {
         let text = std::str::from_utf8(body).ok()?;
         let mut parts = text.split(';');
@@ -85,7 +92,7 @@ impl Win32InputDecoder {
             self.high_surrogate = None;
             return Some(format!("\x1b[{vk};{sc};{uc};{kd};{cs};{rc}_").into_bytes());
         }
-        if kd != 1 || uc == 0 {
+        if uc == 0 || (kd != 1 && vk != VK_MENU) {
             return Some(Vec::new());
         }
         if vk == VK_BACK {
@@ -107,6 +114,31 @@ impl Win32InputDecoder {
         let ch = char::from_u32(scalar)?;
         let mut buf = [0u8; 4];
         Some(ch.encode_utf8(&mut buf).as_bytes().to_vec())
+    }
+}
+
+/// Turns the UTF-16 a console hands out into UTF-8, across reads: a console
+/// gives the two halves of an emoji as two key presses, which one read may
+/// end between.
+#[derive(Default)]
+pub(crate) struct Utf16Input {
+    high_surrogate: Option<u16>,
+}
+
+impl Utf16Input {
+    pub(crate) fn feed(&mut self, units: &[u16]) -> Vec<u8> {
+        let mut units = self
+            .high_surrogate
+            .take()
+            .into_iter()
+            .chain(units.iter().copied())
+            .collect::<Vec<_>>();
+        if let Some(&last) = units.last()
+            && (0xD800..=0xDBFF).contains(&last)
+        {
+            self.high_surrogate = units.pop();
+        }
+        String::from_utf16_lossy(&units).into_bytes()
     }
 }
 
@@ -206,6 +238,29 @@ mod base64_tests {
             "must survive a command line unquoted"
         );
         assert_eq!(encoded.len() % 4, 0);
+    }
+}
+
+#[cfg(test)]
+mod utf16_input_tests {
+    use super::Utf16Input;
+
+    #[test]
+    fn an_emoji_split_between_two_reads_stays_whole() {
+        let units = "a€😀b".encode_utf16().collect::<Vec<_>>();
+        for split in 0..=units.len() {
+            let mut input = Utf16Input::default();
+            let mut out = input.feed(&units[..split]);
+            out.extend(input.feed(&units[split..]));
+            assert_eq!(out, "a€😀b".as_bytes(), "split at {split}");
+        }
+    }
+
+    #[test]
+    fn half_an_emoji_followed_by_a_letter_does_not_swallow_the_letter() {
+        let mut input = Utf16Input::default();
+        assert!(input.feed(&[0xD83D]).is_empty());
+        assert_eq!(input.feed(&[u16::from(b'x')]), "\u{fffd}x".as_bytes());
     }
 }
 
@@ -317,6 +372,30 @@ mod win32_input_decoder_tests {
                 "{sequence:?} was swallowed"
             );
         }
+    }
+
+    /// `€` and then `😀`, the way the outer ConPTY types a character no key
+    /// of the layout has: Alt down, its code on the numeric pad, Alt up.
+    #[test]
+    fn a_character_typed_as_alt_and_its_code_comes_through() {
+        let typed = |unit: u16| {
+            format!(
+                "\x1b[18;56;0;1;2;1_\x1b[97;79;0;1;2;1_\x1b[97;79;0;0;2;1_\x1b[18;56;{unit};0;0;1_"
+            )
+        };
+        let mut decoder = Win32InputDecoder::default();
+        assert_eq!(decoder.feed(typed(0x20AC).as_bytes()), "€".as_bytes());
+        let mut units = [0u16; 2];
+        '😀'.encode_utf16(&mut units);
+        assert!(decoder.feed(typed(units[0]).as_bytes()).is_empty());
+        assert_eq!(decoder.feed(typed(units[1]).as_bytes()), "😀".as_bytes());
+    }
+
+    #[test]
+    fn letting_go_of_alt_alone_types_nothing() {
+        let mut decoder = Win32InputDecoder::default();
+        let decoded = decoder.feed(b"\x1b[18;56;0;1;2;1_\x1b[18;56;0;0;0;1_");
+        assert!(decoded.is_empty());
     }
 
     /// What the outer ConPTY makes of the DEL a terminal sends for
