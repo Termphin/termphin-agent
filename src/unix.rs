@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirEntryExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -457,6 +457,9 @@ fn try_attach(
 ) -> io::Result<Attachment> {
     let size = stdio.map_or_else(|| terminal_size(libc::STDIN_FILENO), to_winsize);
     let mut stream = connect_or_create(name, size)?;
+    let directory = fs::metadata(base_dir()?.join(name))
+        .ok()
+        .map(|found| found.ino());
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     // Masters that predate an optional frame return an error for it, then
     // still accept FRAME_ATTACH. The client ignores one such compatibility
@@ -480,6 +483,7 @@ fn try_attach(
         optional_frames += 1;
     }
     bridge_terminal(
+        directory,
         stream,
         replay,
         optional_frames,
@@ -746,6 +750,7 @@ fn master_process(name: String, size: libc::winsize, ready_fd: RawFd, restore: R
             devices: Mutex::new(HashMap::new()),
             activity: Mutex::new(None),
             front: Mutex::default(),
+            renamed: Mutex::default(),
             went_quiet: Mutex::new(None),
             history: Mutex::new(history),
             notifications: Mutex::new(crate::relay::NotificationScanner::default()),
@@ -1062,6 +1067,8 @@ struct MasterState {
     activity: Mutex<Option<crate::Activity>>,
     /// The program in front, as the attached clients were last told.
     front: Mutex<crate::FrontProgram>,
+    /// The name a rename gave the session, until its clients are told.
+    renamed: Mutex<Option<String>>,
     /// The program that last went quiet and how much output there was then;
     /// still that program with no output since means it is waiting.
     went_quiet: Mutex<Option<(i32, u64)>>,
@@ -1128,7 +1135,6 @@ impl Binary {
 }
 
 fn file_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
     let metadata = fs::metadata(path).ok()?;
     Some((metadata.dev(), metadata.ino()))
 }
@@ -1394,12 +1400,14 @@ impl MasterState {
             }
             Typed::Write(None) => {}
         }
-        self.commands
-            .lock()
-            .expect("commands mutex poisoned")
-            .typed(std::time::Instant::now());
-        self.quiet.lock().expect("quiet mutex poisoned").typed();
-        self.status_seen();
+        if !crate::relay::terminal_reply(data) {
+            self.commands
+                .lock()
+                .expect("commands mutex poisoned")
+                .typed(std::time::Instant::now());
+            self.quiet.lock().expect("quiet mutex poisoned").typed();
+            self.status_seen();
+        }
         self.write_input(data)
     }
 
@@ -1651,6 +1659,10 @@ impl MasterState {
         {
             return;
         }
+        let renamed = self.renamed.lock().expect("renamed mutex poisoned").take();
+        if let Some(name) = renamed {
+            self.broadcast_output(&crate::name_marker(&name));
+        }
         let marker = {
             let mut front = self.front.lock().expect("front mutex poisoned");
             if let Some(name) = name {
@@ -1731,6 +1743,9 @@ impl MasterState {
             return;
         }
         self.program_writes.fetch_add(1, Ordering::SeqCst);
+        if !crate::relay::writes_text(data) {
+            return;
+        }
         let line = self
             .history
             .lock()
@@ -1882,6 +1897,7 @@ impl MasterState {
         fs::rename(&*directory, &destination)?;
         *directory = destination;
         *self.name.lock().expect("name mutex poisoned") = new_name.to_owned();
+        *self.renamed.lock().expect("renamed mutex poisoned") = Some(new_name.to_owned());
         crate::presence::report(None, false);
         Ok(())
     }
@@ -2399,6 +2415,7 @@ fn write_offset(output: &mut impl Write, payload: &[u8]) -> io::Result<()> {
 }
 
 fn bridge_terminal(
+    directory: Option<u64>,
     mut stream: UnixStream,
     replay_requested: bool,
     optional_frames: usize,
@@ -2482,8 +2499,8 @@ fn bridge_terminal(
             return Ok(Attachment::Finished);
         }
 
-        if poll_fds[1].revents & libc::POLLIN != 0 {
-            let frame = match read_frame(&mut stream) {
+        if poll_fds[1].revents != 0 {
+            let frame = match frame_from_master(&mut stream) {
                 Ok(frame) => frame,
                 // An older master drops the connection outright instead of
                 // reporting that the history did not fit in one frame. With
@@ -2491,7 +2508,7 @@ fn bridge_terminal(
                 Err(_) if replay_requested && !painted => {
                     return Ok(Attachment::ReplayRejected);
                 }
-                Err(error) => return Err(error),
+                Err(error) => return let_go(&base_dir()?, directory, error),
             };
             match frame {
                 (FRAME_OUTPUT, data) => {
@@ -2540,9 +2557,41 @@ fn bridge_terminal(
                 _ => {}
             }
         }
-        if poll_fds[1].revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-            return Ok(Attachment::Finished);
-        }
+    }
+}
+
+/// The next frame of the master, on a socket that has something to say -
+/// a hang-up included, which may still have frames waiting before it.
+///
+/// A session that ends says so with [`FRAME_EXIT`]. A socket closed without
+/// one means the master let this client alone go, for falling too far behind,
+/// and the session runs on: an error, so that whoever attached comes back
+/// instead of taking the session for finished.
+fn frame_from_master(stream: &mut UnixStream) -> io::Result<(u8, Vec<u8>)> {
+    read_frame(stream).map_err(|error| match error.kind() {
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => io::Error::new(
+            error.kind(),
+            "the connection to the session was closed, it may still be running",
+        ),
+        _ => error,
+    })
+}
+
+/// What losing the master comes down to. One that ends after a flood of
+/// output can be gone before [`FRAME_EXIT`] gets through to a slow client;
+/// it removes its directory first, so with that gone the session is over.
+/// The directory is known by its inode, since a rename moves it.
+fn let_go(sessions: &Path, directory: Option<u64>, error: io::Error) -> io::Result<Attachment> {
+    let Some(directory) = directory else {
+        return Err(error);
+    };
+    let left = fs::read_dir(sessions)?
+        .flatten()
+        .any(|entry| entry.ino() == directory);
+    if left {
+        Err(error)
+    } else {
+        Ok(Attachment::Finished)
     }
 }
 
@@ -2865,6 +2914,7 @@ pub(crate) fn resume_master(args: Vec<String>) -> io::Result<()> {
         devices: Mutex::new(HashMap::new()),
         activity: Mutex::new(None),
         front: Mutex::default(),
+        renamed: Mutex::default(),
         went_quiet: Mutex::new(None),
         history: Mutex::new(history),
         notifications: Mutex::new(crate::relay::NotificationScanner::default()),
@@ -2905,6 +2955,46 @@ fn close_fd(fd: RawFd) {
 mod tests {
     fn argv(line: &str) -> Vec<String> {
         line.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_client_let_go_is_not_a_session_that_ended() {
+        let (mut client, mut master) = UnixStream::pair().unwrap();
+        send_frame(&mut master, FRAME_OUTPUT, b"last words").unwrap();
+        send_frame(&mut master, FRAME_EXIT, &[]).unwrap();
+        drop(master);
+        assert_eq!(
+            frame_from_master(&mut client).unwrap(),
+            (FRAME_OUTPUT, b"last words".to_vec())
+        );
+        assert_eq!(frame_from_master(&mut client).unwrap().0, FRAME_EXIT);
+
+        let (mut client, mut master) = UnixStream::pair().unwrap();
+        send_frame(&mut master, FRAME_OUTPUT, b"flood").unwrap();
+        master.shutdown(std::net::Shutdown::Both).unwrap();
+        assert_eq!(frame_from_master(&mut client).unwrap().0, FRAME_OUTPUT);
+        assert!(frame_from_master(&mut client).is_err());
+    }
+
+    #[test]
+    fn a_master_that_is_gone_ended_its_session() {
+        let sessions = std::env::temp_dir().join(format!("tp-let-go-{}", std::process::id()));
+        let session = sessions.join("work");
+        fs::create_dir_all(&session).unwrap();
+        let inode = fs::metadata(&session).unwrap().ino();
+        let lost = || io::Error::from(io::ErrorKind::ConnectionReset);
+
+        assert!(let_go(&sessions, Some(inode), lost()).is_err());
+        fs::rename(&session, sessions.join("renamed")).unwrap();
+        assert!(let_go(&sessions, Some(inode), lost()).is_err());
+        assert!(let_go(&sessions, None, lost()).is_err());
+
+        fs::remove_dir_all(sessions.join("renamed")).unwrap();
+        assert!(matches!(
+            let_go(&sessions, Some(inode), lost()),
+            Ok(Attachment::Finished)
+        ));
+        fs::remove_dir_all(&sessions).unwrap();
     }
 
     #[test]

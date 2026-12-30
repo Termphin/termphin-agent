@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `attach` ends with an error, not with success, when the session lets a client go for falling more than 8 MB behind. The session runs on, and an app that read the success as the session's end closed its tab for good.
+- On Windows, characters the keyboard layout has no key for - the euro sign, dashes, arrows, emoji - reach the session instead of disappearing.
+- A terminal's own answers - where the cursor is, what it can do - no longer count as typing. On Alpine and other systems with busybox's shell, which asks at every prompt, a long command's end was never announced.
+- An attached client is told when another device renamed the session, with `OSC 5388;termphin-name;<name>`. It went on under the old name, and after its next reconnect found a new shell there instead of the session.
+- The notice of a command that wrote nothing no longer quotes the command line itself.
+
 ## 0.26.0 - 2026-12-24
 
 - An attached client is told which program has the terminal, with `OSC 5387;termphin-program;<name>` on every attach and change: empty for the shell, and followed by `;agent` when the program reported itself over OSC 7501, which reaches through `ssh` and out of a wrapper script. In tmux it is the program in the active pane. The app uses it to pick the keyboard and to keep shell suggestions out of other programs.

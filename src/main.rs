@@ -1718,6 +1718,13 @@ fn program_marker(name: &str, agent: bool) -> Vec<u8> {
     format!("\x1b]5387;termphin-program;{name}{agent}\x07").into_bytes()
 }
 
+/// `OSC 5388 ; termphin-name ; <name>`: the session goes by this name now.
+/// Sent when another device renamed it, since a client that attaches again
+/// asks for the session by name and the old one would start a new shell.
+pub(crate) fn name_marker(name: &str) -> Vec<u8> {
+    format!("\x1b]5388;termphin-name;{name}\x07").into_bytes()
+}
+
 /// Rows above the cursor [`History::screen_line`] looks through for the last
 /// line a command wrote.
 const WRITTEN_ROWS: u16 = 3;
@@ -3812,6 +3819,11 @@ mod tests {
             look(&mut front, Some(7), later, false, "tmux").as_deref(),
             Some("tmux")
         );
+    }
+
+    #[test]
+    fn a_new_name_is_told_in_a_marker_of_its_own() {
+        assert_eq!(name_marker("work-2"), b"\x1b]5388;termphin-name;work-2\x07");
     }
 
     #[test]
