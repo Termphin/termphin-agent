@@ -1,6 +1,8 @@
 //! Windows session master and attach client. Same wire protocol as
 //! [`crate::unix`]: ConPTY instead of a PTY, a named pipe instead of a Unix
-//! socket, a detached re-exec instead of `fork`+`setsid` for persistence.
+//! socket, a detached re-exec instead of `fork`+`setsid` for persistence. The
+//! console and the shell are in a process of their own, `holder.rs`, so this
+//! one can be replaced by a newer version.
 //!
 //! cwd is reported via a PowerShell prompt hook emitting an OSC marker (no
 //! `/proc/<pid>/cwd` equivalent, and the child's PEB doesn't stay in sync
@@ -12,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -22,7 +24,7 @@ use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessCommandLineInformation,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
     GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, UNICODE_STRING};
@@ -31,8 +33,9 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
-    ReadFile, WriteFile,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    FILE_SHARE_NONE, GetFileInformationByHandle, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
+    WriteFile,
 };
 use windows_sys::Win32::System::Console::{
     CONSOLE_SCREEN_BUFFER_INFO, COORD, ClosePseudoConsole, CreatePseudoConsole,
@@ -65,11 +68,20 @@ use crate::{
     FRAME_CONTROL, FRAME_CONTROL_STATE, FRAME_DEVICE, FRAME_DEVICE_CONTROL, FRAME_ERROR,
     FRAME_EXIT, FRAME_HISTORY, FRAME_INPUT, FRAME_KILL, FRAME_OK, FRAME_OUTPUT, FRAME_PRESENCE,
     FRAME_RENAME, FRAME_REPLAY_DONE, FRAME_RESIZE, FRAME_STATUS, FRAME_STATUS_RESPONSE,
-    HANDSHAKE_TIMEOUT, History, MAX_CLIENTS, PRESENCE_BACK_MARKER, PresenceEvent, PresenceKeys,
-    REPLAY_CHUNK_SIZE, REPLAY_END_MARKER, RestoreState, SCROLLBACK_FLUSH_EVERY_TICKS, SESSION_ENV,
-    TermSize, Typed, Viewers, control_marker, decode_size, devices_field, encode_control_state,
-    encode_size, invalid_input, read_frame, send_frame, strip_resize_reports, validate_name,
+    HANDSHAKE_TIMEOUT, Handover, History, MAX_CLIENTS, PRESENCE_BACK_MARKER, PresenceEvent,
+    PresenceKeys, REPLAY_CHUNK_SIZE, REPLAY_END_MARKER, RestoreState, SCROLLBACK_FLUSH_EVERY_TICKS,
+    SESSION_ENV, TermSize, Typed, Viewers, control_marker, decode_size, devices_field,
+    encode_control_state, encode_size, invalid_input, read_frame, send_frame, strip_resize_reports,
+    validate_name,
 };
+
+mod holder;
+
+pub(crate) use holder::run_as_holder;
+use holder::{FromHolder, Held, HolderLink};
+
+/// `CREATE_NO_WINDOW`, for the commands an agent without a console runs.
+pub(crate) const NO_WINDOW: u32 = CREATE_NO_WINDOW;
 
 /// Ten cheap console reads a second, against a visible lag on every rotation
 /// and keyboard toggle if it were longer.
@@ -278,8 +290,13 @@ impl AsyncPipe {
     ) -> io::Result<usize> {
         let wait = unsafe { WaitForSingleObject(event, timeout_ms.unwrap_or(INFINITE)) };
         if wait == WAIT_TIMEOUT {
-            unsafe {
+            let mut transferred = 0u32;
+            let finished = unsafe {
                 CancelIoEx(self.handle, overlapped);
+                GetOverlappedResult(self.handle, overlapped, &mut transferred, 1)
+            };
+            if win_bool(finished) {
+                return Ok(transferred as usize);
             }
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -358,65 +375,6 @@ impl Write for AsyncPipe {
     }
 }
 
-/// Plain blocking pipe handle, no `OVERLAPPED` - `CreatePipe`'s anonymous
-/// pipes (used for ConPTY) have no `FILE_FLAG_OVERLAPPED` equivalent, and an
-/// overlapped `ReadFile` against one just blocks forever instead of
-/// completing or erroring. Named pipes (the control connections) are opened
-/// with `FILE_FLAG_OVERLAPPED` and use [`AsyncPipe`] instead.
-struct SyncPipe(HANDLE);
-
-unsafe impl Send for SyncPipe {}
-
-impl SyncPipe {
-    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut read = 0u32;
-        let ok = unsafe {
-            ReadFile(
-                self.0,
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                &mut read,
-                std::ptr::null_mut(),
-            )
-        };
-        if !win_bool(ok) {
-            return Err(last_error());
-        }
-        Ok(read as usize)
-    }
-
-    fn write_all(&self, mut buf: &[u8]) -> io::Result<()> {
-        while !buf.is_empty() {
-            let mut written = 0u32;
-            let ok = unsafe {
-                WriteFile(
-                    self.0,
-                    buf.as_ptr(),
-                    buf.len() as u32,
-                    &mut written,
-                    std::ptr::null_mut(),
-                )
-            };
-            if !win_bool(ok) {
-                return Err(last_error());
-            }
-            if written == 0 {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "wrote zero bytes"));
-            }
-            buf = &buf[written as usize..];
-        }
-        Ok(())
-    }
-}
-
-impl Drop for SyncPipe {
-    fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.0);
-        }
-    }
-}
-
 fn read_frame_timeout(pipe: &AsyncPipe, timeout_ms: Option<u32>) -> io::Result<(u8, Vec<u8>)> {
     let mut header = [0_u8; 5];
     pipe.read_exact_timeout(&mut header, timeout_ms)?;
@@ -429,12 +387,23 @@ fn read_frame_timeout(pipe: &AsyncPipe, timeout_ms: Option<u32>) -> io::Result<(
     Ok((header[0], payload))
 }
 
-fn create_pipe_instance(path: &str, security: &OwnerOnlySecurity) -> io::Result<AsyncPipe> {
+/// A new instance of the pipe [path], which must not exist yet when it is to
+/// be the [first] one.
+fn create_pipe_instance(
+    path: &str,
+    security: &OwnerOnlySecurity,
+    first: bool,
+) -> io::Result<AsyncPipe> {
     let wide = to_wide(path);
+    let first = if first {
+        FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        0
+    };
     let handle = unsafe {
         CreateNamedPipeW(
             wide.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | first,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
             PIPE_UNLIMITED_INSTANCES,
             65536,
@@ -464,40 +433,60 @@ fn accept(pipe: &AsyncPipe) -> io::Result<()> {
     if error != ERROR_IO_PENDING {
         return Err(io::Error::from_raw_os_error(error as i32));
     }
-    let wait = unsafe { WaitForSingleObject(event.0, INFINITE) };
-    if wait != WAIT_OBJECT_0 {
-        return Err(last_error());
+    let mut transferred = 0u32;
+    if win_bool(unsafe { GetOverlappedResult(pipe.handle, &overlapped, &mut transferred, 1) }) {
+        Ok(())
+    } else {
+        Err(last_error())
     }
-    Ok(())
 }
 
 fn try_connect(name: &str) -> io::Result<AsyncPipe> {
-    let path = to_wide(&pipe_path(name));
-    let handle = unsafe {
-        CreateFileW(
-            path.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_NONE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-        return Ok(AsyncPipe::from_raw(handle));
+    let path = pipe_path(name);
+    match open_pipe(&path) {
+        Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+            unsafe { WaitNamedPipeW(to_wide(&path).as_ptr(), 2000) };
+            open_pipe(&path)
+        }
+        result => result,
     }
-    let error = unsafe { GetLastError() };
-    if error == ERROR_PIPE_BUSY {
-        let wide = to_wide(&pipe_path(name));
-        unsafe { WaitNamedPipeW(wide.as_ptr(), 2000) };
-        return try_connect_once(name);
-    }
-    Err(io::Error::from_raw_os_error(error as i32))
 }
 
-fn try_connect_once(name: &str) -> io::Result<AsyncPipe> {
-    let path = to_wide(&pipe_path(name));
+/// Connects to the running session [name] as [`try_connect`] does, waiting
+/// up to [patience] for one whose shell runs while nobody answers for it: a
+/// newer master is taking over, or a new one starting in place of one that
+/// is gone.
+fn connect_running(name: &str, patience: Duration) -> io::Result<AsyncPipe> {
+    let directory = session_dir(name)?;
+    let until = Instant::now() + patience;
+    loop {
+        let held = holder::is_running(&directory);
+        match try_connect(name) {
+            Err(_) if held && Instant::now() < until => thread::sleep(CONNECT_INTERVAL),
+            result => return result,
+        }
+    }
+}
+
+/// How long a command waits for a running session to answer.
+const COMMAND_PATIENCE: Duration = Duration::from_secs(5);
+
+/// How long an attach does, which would start another session otherwise.
+const ATTACH_PATIENCE: Duration = Duration::from_secs(30);
+
+/// How long an attach waits for the master it started.
+const START_PATIENCE: Duration = Duration::from_secs(10);
+
+const CONNECT_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Whether there is a session [name], also while nobody answers for it.
+fn is_running(name: &str) -> bool {
+    try_connect(name).is_ok()
+        || session_dir(name).is_ok_and(|directory| holder::is_running(&directory))
+}
+
+fn open_pipe(path: &str) -> io::Result<AsyncPipe> {
+    let path = to_wide(path);
     let handle = unsafe {
         CreateFileW(
             path.as_ptr(),
@@ -549,90 +538,43 @@ impl Drop for CreationLock {
     }
 }
 
-struct PseudoConsole {
-    handle: HPCON,
-}
-
-unsafe impl Send for PseudoConsole {}
-
-impl Drop for PseudoConsole {
-    fn drop(&mut self) {
-        unsafe {
-            ClosePseudoConsole(self.handle);
-        }
-    }
-}
-
-struct ChildProcess {
-    process: HANDLE,
-    #[allow(dead_code)]
-    thread: HANDLE,
-}
-
-unsafe impl Send for ChildProcess {}
-unsafe impl Sync for ChildProcess {}
-
-impl Drop for ChildProcess {
-    fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.process);
-            CloseHandle(self.thread);
-        }
-    }
-}
-
-fn create_pipe_pair() -> io::Result<(HANDLE, HANDLE)> {
-    let mut read: HANDLE = std::ptr::null_mut();
-    let mut write: HANDLE = std::ptr::null_mut();
-    let ok = unsafe {
-        windows_sys::Win32::System::Pipes::CreatePipe(&mut read, &mut write, std::ptr::null(), 0)
-    };
-    if !win_bool(ok) {
-        return Err(last_error());
-    }
-    Ok((read, write))
-}
-
-/// The hook rides in on the command line, not the shell's input: typed, the
-/// shell echoes it, and hiding that took a `Clear-Host` that wiped scrollback.
-fn shell_command_line() -> String {
-    if let Ok(custom) = env::var("TERMPHIN_SHELL") {
-        return custom;
-    }
-    format!(
-        "powershell.exe -NoLogo -NoExit -EncodedCommand {}",
-        base64_utf16le(CWD_PROMPT_HOOK)
-    )
-}
-
 /// Processes that belong to the console itself, not to anything the user
 /// ran: ConPTY starts its host as a child of the shell.
 const CONSOLE_HOSTS: [&str; 2] = ["conhost.exe", "openconsole.exe"];
 
-/// The command the shell [shell] is running: its newest child process other
-/// than the console host. Windows has no foreground process group to ask,
-/// and a command the shell runs is its child - a pipeline's processes are
-/// all children, the newest standing for it.
+/// The command the shell [shell] is running, also in a shell started inside
+/// it: see [`crate::insight::command_in_front`]. Windows has no foreground
+/// process group to ask, and a command a shell runs is its child - a
+/// pipeline's processes are all children, the newest standing for it.
 fn running_command(shell: u32) -> Option<u32> {
+    let newest = newest_children();
+    crate::insight::command_in_front(
+        shell,
+        |pid| newest.get(&pid).copied(),
+        |pid| arguments(pid as i32),
+    )
+}
+
+/// The newest child of every process that has one, console hosts aside, from
+/// one snapshot of the process list.
+fn newest_children() -> HashMap<u32, u32> {
+    let mut newest = HashMap::new();
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
-        return None;
+        return newest;
     }
     let mut entry = unsafe { std::mem::zeroed::<PROCESSENTRY32W>() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    let mut newest = None;
     let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
     while more {
-        if entry.th32ParentProcessID == shell {
-            let length = entry
-                .szExeFile
-                .iter()
-                .position(|&unit| unit == 0)
-                .unwrap_or(entry.szExeFile.len());
-            let name = String::from_utf16_lossy(&entry.szExeFile[..length]).to_lowercase();
-            if !CONSOLE_HOSTS.contains(&name.as_str()) {
-                newest = Some(entry.th32ProcessID);
-            }
+        let length = entry
+            .szExeFile
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..length]).to_lowercase();
+        if !CONSOLE_HOSTS.contains(&name.as_str()) {
+            newest.insert(entry.th32ParentProcessID, entry.th32ProcessID);
         }
         more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
     }
@@ -641,9 +583,13 @@ fn running_command(shell: u32) -> Option<u32> {
 }
 
 /// How a notification names the command running as process [pid]: its
-/// command line, split as Windows programs split theirs, through
-/// [`crate::relay::command_label`].
+/// command line through [`crate::relay::command_label`].
 fn command_name(pid: i32) -> Option<String> {
+    crate::relay::command_label(&arguments(pid)?)
+}
+
+/// The command line of process [pid], split as Windows programs split theirs.
+fn arguments(pid: i32) -> Option<Vec<String>> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
     if process.is_null() {
         return None;
@@ -681,110 +627,7 @@ fn command_name(pid: i32) -> Option<String> {
     }
     let units = unsafe { std::slice::from_raw_parts(text.Buffer, usize::from(text.Length) / 2) };
     let line = String::from_utf16_lossy(units);
-    crate::relay::command_label(&crate::relay::split_command_line(&line))
-}
-
-/// Returns the pseudo console, the write end of its input pipe, the read end
-/// of its output pipe, and the shell process attached to it.
-fn spawn_conpty_shell(
-    size: TermSize,
-) -> io::Result<(PseudoConsole, SyncPipe, SyncPipe, ChildProcess)> {
-    let (pty_in_read, pty_in_write) = create_pipe_pair()?;
-    let (pty_out_read, pty_out_write) = create_pipe_pair()?;
-
-    let coord = COORD {
-        X: size.cols as i16,
-        Y: size.rows as i16,
-    };
-    let mut hpc: HPCON = 0;
-    let result = unsafe { CreatePseudoConsole(coord, pty_in_read, pty_out_write, 0, &mut hpc) };
-    // The pseudo console owns these two ends now; only the other two (which
-    // we keep using) are still ours to close.
-    unsafe {
-        CloseHandle(pty_in_read);
-        CloseHandle(pty_out_write);
-    }
-    if result != 0 {
-        unsafe {
-            CloseHandle(pty_in_write);
-            CloseHandle(pty_out_read);
-        }
-        return Err(io::Error::from_raw_os_error(result));
-    }
-    let pseudo_console = PseudoConsole { handle: hpc };
-
-    let child = spawn_attached_process(&shell_command_line(), hpc)?;
-
-    Ok((
-        pseudo_console,
-        SyncPipe(pty_in_write),
-        SyncPipe(pty_out_read),
-        child,
-    ))
-}
-
-/// The shell gets neither a process group of its own nor the master's
-/// "ignore Ctrl+C", which the master has from being started in one: either
-/// leaves the shell ignoring Ctrl+C, so a Ctrl+C typed into the session would
-/// stop nothing.
-fn spawn_attached_process(command_line: &str, hpc: HPCON) -> io::Result<ChildProcess> {
-    unsafe {
-        let mut size: usize = 0;
-        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
-        let mut buffer = vec![0_u8; size];
-        let attribute_list = buffer.as_mut_ptr() as *mut core::ffi::c_void;
-        if InitializeProcThreadAttributeList(attribute_list, 1, 0, &mut size) == 0 {
-            return Err(last_error());
-        }
-        let update_ok = UpdateProcThreadAttribute(
-            attribute_list,
-            0,
-            PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-            hpc as *const core::ffi::c_void,
-            std::mem::size_of::<HPCON>(),
-            std::ptr::null_mut(),
-            std::ptr::null(),
-        );
-        if !win_bool(update_ok) {
-            DeleteProcThreadAttributeList(attribute_list);
-            return Err(last_error());
-        }
-
-        let mut startup_info: STARTUPINFOEXW = std::mem::zeroed();
-        startup_info.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-        startup_info.lpAttributeList = attribute_list;
-
-        let mut process_info: PROCESS_INFORMATION = std::mem::zeroed();
-        let mut wide_cmd = to_wide(command_line);
-        // No CREATE_NO_WINDOW here: it is not part of Microsoft's own ConPTY
-        // sample and appears to interfere with the pseudo console attachment
-        // itself rather than being a harmless no-op.
-        let flags = EXTENDED_STARTUPINFO_PRESENT;
-        SetConsoleCtrlHandler(None, 0);
-
-        let ok = CreateProcessW(
-            std::ptr::null(),
-            wide_cmd.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            flags,
-            std::ptr::null(),
-            std::ptr::null(),
-            &startup_info.StartupInfo,
-            &mut process_info,
-        );
-
-        DeleteProcThreadAttributeList(attribute_list);
-
-        if !win_bool(ok) {
-            return Err(last_error());
-        }
-        Ok(ChildProcess {
-            process: process_info.hProcess,
-            thread: process_info.hThread,
-        })
-    }
+    Some(crate::relay::split_command_line(&line))
 }
 
 struct ClientChannel {
@@ -906,9 +749,8 @@ struct MasterState {
     name: Mutex<String>,
     directory: Mutex<PathBuf>,
     created_at: u64,
-    child: ChildProcess,
-    pseudo_console: Mutex<PseudoConsole>,
-    pty_write: Mutex<SyncPipe>,
+    /// The process that has the shell and its console.
+    holder: HolderLink,
     clients: Mutex<HashMap<u64, Arc<ClientChannel>>>,
     /// Clients whose phone said it went to the background; see
     /// [`crate::FRAME_PRESENCE`].
@@ -919,8 +761,21 @@ struct MasterState {
     viewers: Mutex<Viewers>,
     size: Mutex<TermSize>,
     pending_listener: Mutex<Option<RawHandle>>,
+    /// Connections being served, attached or not.
+    connections: AtomicUsize,
+    /// Set while the session is being handed over, when nobody may connect.
+    handing_over: AtomicBool,
+    /// Whether the accept loop is taking connections, which it stops for
+    /// [`Self::handing_over`].
+    listening: Mutex<bool>,
+    listening_changed: Condvar,
+    /// The binary this master runs, as it was on disk when it started, so a
+    /// newer one installed over it is noticed.
+    binary: Option<Binary>,
+    /// The installed binary last considered for an upgrade, so one that
+    /// cannot take the session over is not asked again every tick.
+    upgrade_considered: Mutex<Option<(u64, u64)>>,
     terminating: AtomicBool,
-    pty_closed: AtomicBool,
     /// The shell's process id, whose children are the commands it runs.
     shell_pid: u32,
     /// The command the shell is running, as of the last look - see
@@ -1602,11 +1457,8 @@ impl MasterState {
     }
 
     fn write_input(&self, data: &[u8]) -> io::Result<()> {
-        let encoded = crate::win32_codec::for_conpty_input(data);
-        self.pty_write
-            .lock()
-            .expect("pty mutex poisoned")
-            .write_all(&encoded)
+        self.holder
+            .input(&crate::win32_codec::for_conpty_input(data))
     }
 
     /// Returns whether the size actually changed, matching the Unix build's
@@ -1616,22 +1468,7 @@ impl MasterState {
         if *current == size {
             return Ok(false);
         }
-        let coord = COORD {
-            X: size.cols as i16,
-            Y: size.rows as i16,
-        };
-        let result = unsafe {
-            ResizePseudoConsole(
-                self.pseudo_console
-                    .lock()
-                    .expect("pty mutex poisoned")
-                    .handle,
-                coord,
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::from_raw_os_error(result));
-        }
+        self.holder.resize(size)?;
         self.history
             .lock()
             .expect("history mutex poisoned")
@@ -1668,7 +1505,7 @@ impl MasterState {
         let mut directory = self.directory.lock().expect("directory mutex poisoned");
         let destination = base_dir()?.join(new_name);
         if destination.exists() {
-            if try_connect(new_name).is_ok() {
+            if is_running(new_name) {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "session name is already in use",
@@ -1680,6 +1517,21 @@ impl MasterState {
         *directory = destination;
         *self.name.lock().expect("name mutex poisoned") = new_name.to_owned();
         *self.renamed.lock().expect("renamed mutex poisoned") = Some(new_name.to_owned());
+        let _ = self.holder.renamed(new_name);
+        self.interrupt_listener();
+        crate::presence::report(None, false);
+        Ok(())
+    }
+
+    fn kill_shell(&self) {
+        if self.terminating.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.holder.kill();
+    }
+
+    /// Gets the accept loop out of waiting for a connection.
+    fn interrupt_listener(&self) {
         if let Some(handle) = self
             .pending_listener
             .lock()
@@ -1690,36 +1542,179 @@ impl MasterState {
                 CancelIoEx(handle.0, std::ptr::null());
             }
         }
-        crate::presence::report(None, false);
-        Ok(())
     }
 
-    fn kill_shell(&self) {
-        if self.terminating.swap(true, Ordering::SeqCst) {
+    /// Starts a newer binary installed over this one, which asks the holder
+    /// for the session. Nothing changes for the session until it does: see
+    /// [`Self::follow_holder`].
+    ///
+    /// Only while nobody is attached, so no one is cut off, and only a later
+    /// version that says it can take a session over. One that cannot is
+    /// noted and left alone until something else is installed.
+    fn upgrade_if_installed(&self) {
+        let Some(binary) = &self.binary else {
+            return;
+        };
+        let Some(installed) = file_identity(&binary.path) else {
+            return;
+        };
+        if installed == binary.identity || self.in_use() {
             return;
         }
-        unsafe {
-            TerminateProcess(self.child.process, 1);
+        {
+            let mut considered = self
+                .upgrade_considered
+                .lock()
+                .expect("upgrade mutex poisoned");
+            if *considered == Some(installed) {
+                return;
+            }
+            *considered = Some(installed);
         }
-        self.close_pseudo_console();
+        if crate::can_take_over(&binary.path) {
+            let name = self.name.lock().expect("name mutex poisoned").clone();
+            let _ = holder::start_front(&binary.path, &name, &self.holder.pipe);
+        }
     }
 
-    /// Terminating the child does not tear down ConPTY by itself - its
-    /// actual writer is conhost, a separate process `CreatePseudoConsole`
-    /// spawns internally, which keeps the output pipe open until this call.
-    /// Guarded so [`Self::kill_shell`] and [`Self::finish`] can both call it.
-    fn close_pseudo_console(&self) {
-        if self.pty_closed.swap(true, Ordering::SeqCst) {
-            return;
+    fn in_use(&self) -> bool {
+        !self
+            .clients
+            .lock()
+            .expect("clients mutex poisoned")
+            .is_empty()
+    }
+
+    /// Stops taking connections, for the session to be handed over with
+    /// nobody on it. An attach meanwhile sees that the holder runs and waits:
+    /// see [`connect_running`]. `false` when somebody is connected, and then
+    /// it goes on as before.
+    fn stop_listening(&self) -> bool {
+        if self.in_use() {
+            return false;
         }
-        unsafe {
-            ClosePseudoConsole(
-                self.pseudo_console
-                    .lock()
-                    .expect("pty mutex poisoned")
-                    .handle,
-            );
+        self.handing_over.store(true, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(1);
+        let mut listening = self.listening.lock().expect("listening mutex poisoned");
+        while Instant::now() < until && (*listening || self.connections.load(Ordering::SeqCst) > 0)
+        {
+            self.interrupt_listener();
+            listening = self
+                .listening_changed
+                .wait_timeout(listening, Duration::from_millis(10))
+                .expect("listening mutex poisoned")
+                .0;
         }
+        let stopped = !*listening;
+        drop(listening);
+        if stopped && self.connections.load(Ordering::SeqCst) == 0 {
+            return true;
+        }
+        self.listen_again();
+        false
+    }
+
+    fn listen_again(&self) {
+        self.handing_over.store(false, Ordering::SeqCst);
+        self.listening_changed.notify_all();
+    }
+
+    /// Waits until connections may be taken, saying meanwhile that none are.
+    fn wait_to_listen(&self) {
+        let mut listening = self.listening.lock().expect("listening mutex poisoned");
+        while self.handing_over.load(Ordering::SeqCst) {
+            *listening = false;
+            self.listening_changed.notify_all();
+            listening = self
+                .listening_changed
+                .wait_timeout(listening, Duration::from_millis(100))
+                .expect("listening mutex poisoned")
+                .0;
+        }
+        *listening = true;
+    }
+
+    /// Leaves what the newer front needs in the session's directory. The
+    /// handover itself goes last: without it the rest does not count.
+    fn write_handover(&self) -> io::Result<()> {
+        let directory = self
+            .directory
+            .lock()
+            .expect("directory mutex poisoned")
+            .clone();
+        let mut history = self.history.lock().expect("history mutex poisoned");
+        std::fs::write(
+            directory.join(crate::HANDOVER_SCREEN_FILE),
+            history.snapshot(),
+        )?;
+        let handover = Handover {
+            name: self.name.lock().expect("name mutex poisoned").clone(),
+            created_at: self.created_at,
+            shell_pid: self.shell_pid as i32,
+            epoch: 0,
+            total: 0,
+            restored: history.restored(),
+        };
+        std::fs::write(directory.join(crate::HANDOVER_FILE), handover.encode())
+    }
+
+    /// Reads what the holder sends for as long as this master has the
+    /// session: the shell's output, and the steps of handing it to a newer
+    /// one, which this one can take back until the newer one says it runs.
+    ///
+    /// A holder that is gone without a word crashed and took the shell with
+    /// it. What the session had written stays then, to be restored by the
+    /// next attach.
+    fn follow_holder(&self) -> ! {
+        while let Ok(message) = self.holder.next() {
+            match message {
+                FromHolder::Output(data) => {
+                    let output = strip_resize_reports(&data);
+                    if !output.is_empty() {
+                        self.program_output(&output);
+                    }
+                }
+                FromHolder::Successor => {
+                    if self.stop_listening() {
+                        let _ = self.holder.pause();
+                    } else {
+                        let _ = self.holder.decline();
+                        self.consider_again();
+                    }
+                }
+                FromHolder::Paused => {
+                    if self.write_handover().is_ok() {
+                        let _ = self.holder.hand_over();
+                    } else {
+                        let _ = self.holder.decline();
+                        self.take_back();
+                    }
+                }
+                FromHolder::Resume => self.take_back(),
+                FromHolder::Gone => std::process::exit(0),
+                FromHolder::Exit => self.finish(),
+            }
+        }
+        if self.terminating.load(Ordering::SeqCst) {
+            self.finish();
+        }
+        self.flush_scrollback();
+        std::process::exit(1);
+    }
+
+    /// Carries on with a session whose newer master did not make it.
+    fn take_back(&self) {
+        remove_handover(&self.directory.lock().expect("directory mutex poisoned"));
+        self.listen_again();
+    }
+
+    /// Lets the installed binary be tried again, after somebody was in the
+    /// way.
+    fn consider_again(&self) {
+        *self
+            .upgrade_considered
+            .lock()
+            .expect("upgrade mutex poisoned") = None;
     }
 
     fn flush_scrollback(&self) {
@@ -1753,10 +1748,7 @@ impl MasterState {
             }
         }
         self.flush_scrollback();
-        unsafe {
-            TerminateProcess(self.child.process, 1);
-        }
-        self.close_pseudo_console();
+        let _ = self.holder.kill();
         let directory = self
             .directory
             .lock()
@@ -1766,6 +1758,50 @@ impl MasterState {
         let _ = std::fs::remove_dir_all(directory);
         crate::presence::report(Some(&name), true);
         std::process::exit(0)
+    }
+}
+
+/// The name a binary called [name] had before an update renamed it.
+fn installed_name(name: &str) -> &str {
+    name.find(".exe.old-")
+        .map_or(name, |end| &name[..end + ".exe".len()])
+}
+
+/// A binary on disk, by path and by the file it was when looked at.
+struct Binary {
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl Binary {
+    /// The executable this process runs, by the path the agent is installed
+    /// at, also when an update has renamed it to `termphin-agent.exe.old-...`.
+    fn current() -> Option<Self> {
+        let path = env::current_exe().ok()?;
+        let identity = file_identity(&path)?;
+        let path = path.with_file_name(installed_name(path.file_name()?.to_str()?));
+        Some(Self { path, identity })
+    }
+}
+
+/// Which file [path] is now: the volume it is on and its number there, which
+/// an installed update changes, since it goes in as a new file.
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    let file = std::fs::File::open(path).ok()?;
+    let mut found = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut found) };
+    win_bool(ok).then(|| {
+        (
+            u64::from(found.dwVolumeSerialNumber),
+            u64::from(found.nFileIndexHigh) << 32 | u64::from(found.nFileIndexLow),
+        )
+    })
+}
+
+fn remove_handover(directory: &Path) {
+    for file in [crate::HANDOVER_FILE, crate::HANDOVER_SCREEN_FILE] {
+        let _ = std::fs::remove_file(directory.join(file));
     }
 }
 
@@ -1876,8 +1912,8 @@ pub(crate) fn run_as_master(mut args: impl Iterator<Item = String>) -> io::Resul
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| invalid_input("missing row count"))?;
     let size = TermSize { cols, rows };
-
     let directory = session_dir(&name)?;
+    let listener = first_listener(&name, || holder::is_running(&directory))?;
     // `connect_or_create` already created the directory, so only `created_at`
     // tells a rebuilt session from a new one.
     let restore = if directory.join("created_at").exists() {
@@ -1892,8 +1928,11 @@ pub(crate) fn run_as_master(mut args: impl Iterator<Item = String>) -> io::Resul
     // Before the shell starts, which is what inherits it; nothing else runs yet.
     unsafe { env::set_var(SESSION_ENV, &name) };
 
-    let (pseudo_console, pty_write, pty_read, child) =
-        spawn_conpty_shell(size).map_err(|error| log_master_error(&directory_log, error))?;
+    let pipe = holder::new_pipe();
+    holder::remember(&directory, &pipe)?;
+    let (link, held) = holder::start(&name, &pipe, size)
+        .and_then(|_| HolderLink::take(&pipe, HOLDER_START_PATIENCE))
+        .map_err(|error| log_master_error(&directory_log, error))?;
 
     let created_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1908,131 +1947,205 @@ pub(crate) fn run_as_master(mut args: impl Iterator<Item = String>) -> io::Resul
     if restore.restored {
         history.seed_restored(&restore.scrollback, restore.reboot_restored);
     }
-
-    let shell_pid = unsafe { GetProcessId(child.process) };
-    let state = Arc::new(MasterState {
-        name: Mutex::new(name.clone()),
-        directory: Mutex::new(directory),
+    let session = Session {
+        name,
+        directory,
         created_at,
-        child,
-        shell_pid,
-        foreground: Mutex::new(None),
-        notifications: Mutex::new(crate::relay::NotificationScanner::default()),
-        relay: Mutex::new(crate::relay::Relay::default()),
-        commands: Mutex::new(crate::relay::CommandWatch::default()),
-        quiet: Mutex::new(crate::relay::QuietWatch::default()),
-        status: Mutex::new(crate::status::ProgramStatus::default()),
-        agent_baseline: Mutex::new(None),
-        last_line: Mutex::new(crate::relay::LastLines::default()),
-        program_writes: AtomicU64::new(0),
-        quiet_announced: Mutex::new(crate::relay::QuietAnnounced::default()),
-        watchers: Mutex::new(crate::relay::Watchers::default()),
-        activity: Mutex::new(None),
-        front: Mutex::default(),
-        renamed: Mutex::default(),
-        went_quiet: Mutex::new(None),
-        pseudo_console: Mutex::new(pseudo_console),
-        pty_write: Mutex::new(pty_write),
-        clients: Mutex::new(HashMap::new()),
-        away: Mutex::new(HashSet::new()),
-        devices: Mutex::new(HashMap::new()),
-        history: Mutex::new(history),
-        viewers: Mutex::new(Viewers::default()),
-        size: Mutex::new(size),
-        pending_listener: Mutex::new(None),
-        pty_closed: AtomicBool::new(false),
-        terminating: AtomicBool::new(false),
-    });
-    crate::remember_shell(
-        &state.directory.lock().expect("directory mutex poisoned"),
-        shell_pid,
-    );
+        history,
+    };
+    session
+        .run(link, held, listener)
+        .map_err(|error| log_master_error(&directory_log, error))
+}
 
-    let reader_state = Arc::clone(&state);
-    thread::spawn(move || {
-        let mut buffer = [0_u8; 8192];
+/// How long a new session's holder may take to start.
+const HOLDER_START_PATIENCE: Duration = Duration::from_secs(8);
+
+/// How long a master that takes a session over looks for its holder, which
+/// is running already.
+const HOLDER_CONNECT_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Entry point for `termphin-agent __master-resume <name> <holder pipe>`: a
+/// newer binary taking a session over from the master running it, or one
+/// started by the holder because the master is gone. That one left no
+/// handover, which costs what was written since the last scrollback flush
+/// and nothing more.
+pub(crate) fn resume_master(args: Vec<String>) -> io::Result<()> {
+    let [name, pipe] = args.as_slice() else {
+        return Err(invalid_input("usage: __master-resume <name> <holder pipe>"));
+    };
+    install_master_panic_log(session_dir(name)?);
+    let (link, held) = HolderLink::take(pipe, HOLDER_CONNECT_PATIENCE)?;
+    let directory = session_dir(&held.name)?;
+    install_master_panic_log(directory.clone());
+
+    let handover = std::fs::read_to_string(directory.join(crate::HANDOVER_FILE))
+        .ok()
+        .and_then(|text| Handover::decode(&text));
+    let screen = if handover.is_some() {
+        crate::HANDOVER_SCREEN_FILE
+    } else {
+        "scrollback"
+    };
+    let screen = std::fs::read(directory.join(screen)).unwrap_or_default();
+    let created_at = handover
+        .as_ref()
+        .map(|handover| handover.created_at)
+        .or_else(|| {
+            let text = std::fs::read_to_string(directory.join("created_at")).ok()?;
+            text.trim().parse().ok()
+        })
+        .unwrap_or_default();
+    let restored = handover.is_some_and(|handover| handover.restored);
+    let listener = first_listener(&held.name, || false)?;
+    let session = Session {
+        name: held.name.clone(),
+        directory,
+        created_at,
+        history: History::resumed(held.size.rows, held.size.cols, &screen, restored),
+    };
+    session.run(link, held, listener)
+}
+
+/// The pipe a new session [name] is reached at, which there is only one of:
+/// a second master, started by an attach that came before this one listened,
+/// stops here once the session is [taken], and both attaches get that one. A
+/// session of the same name that is just ending gets a moment to.
+fn first_listener(name: &str, taken: impl Fn() -> bool) -> io::Result<AsyncPipe> {
+    let security = OwnerOnlySecurity::new()?;
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        match create_pipe_instance(&pipe_path(name), &security, true) {
+            Err(_) if Instant::now() < until && !taken() => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// What a master knows of its session before it runs it.
+struct Session {
+    name: String,
+    directory: PathBuf,
+    created_at: u64,
+    history: History,
+}
+
+impl Session {
+    /// Runs the session until its shell ends or a newer master has it, taking
+    /// the first connection on [listener]. Everything that can fail comes
+    /// before [`HolderLink::accepted`], while the master that had the session
+    /// before can still take it back.
+    fn run(self, holder: HolderLink, held: Held, listener: AsyncPipe) -> io::Result<()> {
+        let security = OwnerOnlySecurity::new()?;
+        let mut listener = Some(listener);
+        let directory = self.directory.clone();
+        crate::remember_shell(&self.directory, held.shell_pid);
+        let state = Arc::new(MasterState {
+            name: Mutex::new(self.name),
+            directory: Mutex::new(self.directory),
+            created_at: self.created_at,
+            holder,
+            shell_pid: held.shell_pid,
+            foreground: Mutex::new(None),
+            notifications: Mutex::new(crate::relay::NotificationScanner::default()),
+            relay: Mutex::new(crate::relay::Relay::default()),
+            commands: Mutex::new(crate::relay::CommandWatch::default()),
+            quiet: Mutex::new(crate::relay::QuietWatch::default()),
+            status: Mutex::new(crate::status::ProgramStatus::default()),
+            agent_baseline: Mutex::new(None),
+            last_line: Mutex::new(crate::relay::LastLines::default()),
+            program_writes: AtomicU64::new(0),
+            quiet_announced: Mutex::new(crate::relay::QuietAnnounced::default()),
+            watchers: Mutex::new(crate::relay::Watchers::default()),
+            activity: Mutex::new(None),
+            front: Mutex::default(),
+            renamed: Mutex::default(),
+            went_quiet: Mutex::new(None),
+            clients: Mutex::new(HashMap::new()),
+            away: Mutex::new(HashSet::new()),
+            devices: Mutex::new(HashMap::new()),
+            history: Mutex::new(self.history),
+            viewers: Mutex::new(Viewers::default()),
+            size: Mutex::new(held.size),
+            pending_listener: Mutex::new(None),
+            connections: AtomicUsize::new(0),
+            handing_over: AtomicBool::new(false),
+            listening: Mutex::new(true),
+            listening_changed: Condvar::new(),
+            binary: Binary::current(),
+            upgrade_considered: Mutex::new(None),
+            terminating: AtomicBool::new(false),
+        });
+
+        state.holder.accepted()?;
+        remove_handover(&directory);
+        let reader_state = Arc::clone(&state);
+        thread::spawn(move || reader_state.follow_holder());
+        crate::presence::start_heartbeat();
+
+        let persistence_state = Arc::clone(&state);
+        thread::spawn(move || {
+            let mut tick: u32 = 0;
+            loop {
+                thread::sleep(crate::CWD_POLL_INTERVAL);
+                if persistence_state.terminating.load(Ordering::SeqCst) {
+                    return;
+                }
+                if persistence_state.handing_over.load(Ordering::SeqCst) {
+                    continue;
+                }
+                tick += 1;
+                persistence_state.watch_command();
+                persistence_state.upgrade_if_installed();
+                // First tick included: see the same loop in `unix.rs`.
+                if tick == 1 || tick.is_multiple_of(SCROLLBACK_FLUSH_EVERY_TICKS) {
+                    persistence_state.flush_scrollback();
+                }
+            }
+        });
+
+        static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
         loop {
-            match pty_read.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    let output = strip_resize_reports(&buffer[..count]);
-                    if !output.is_empty() {
-                        reader_state.program_output(&output);
+            state.wait_to_listen();
+            let pipe = match listener.take() {
+                Some(pipe) => pipe,
+                None => {
+                    let current_name = state.name.lock().expect("name mutex poisoned").clone();
+                    match create_pipe_instance(&pipe_path(&current_name), &security, false) {
+                        Ok(pipe) => pipe,
+                        Err(_) => break,
                     }
                 }
-                Err(error) if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => break,
-                Err(_) => break,
+            };
+            *state
+                .pending_listener
+                .lock()
+                .expect("pending listener mutex poisoned") = Some(RawHandle(pipe.raw_handle()));
+            let accepted = accept(&pipe);
+            *state
+                .pending_listener
+                .lock()
+                .expect("pending listener mutex poisoned") = None;
+            if accepted.is_err() {
+                continue;
             }
-        }
-        reader_state.finish();
-    });
-    crate::presence::start_heartbeat();
-
-    // ConPTY holds its output pipe open after the shell exits, until it is
-    // closed - so without this an `exit` would leave the session listed, and
-    // its clients attached to nothing, for good.
-    let exit_state = Arc::clone(&state);
-    let shell = RawHandle(state.child.process);
-    thread::spawn(move || {
-        let shell = shell;
-        unsafe { WaitForSingleObject(shell.0, INFINITE) };
-        exit_state.close_pseudo_console();
-    });
-
-    let persistence_state = Arc::clone(&state);
-    thread::spawn(move || {
-        let mut tick: u32 = 0;
-        loop {
-            thread::sleep(crate::CWD_POLL_INTERVAL);
-            if persistence_state.terminating.load(Ordering::SeqCst) {
-                return;
+            let taken = state.connections.fetch_add(1, Ordering::SeqCst);
+            if taken >= MAX_CLIENTS {
+                state.connections.fetch_sub(1, Ordering::SeqCst);
+                continue;
             }
-            tick += 1;
-            persistence_state.watch_command();
-            // First tick included: see the same loop in `unix.rs`.
-            if tick == 1 || tick.is_multiple_of(SCROLLBACK_FLUSH_EVERY_TICKS) {
-                persistence_state.flush_scrollback();
-            }
+            let id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+            let client_state = Arc::clone(&state);
+            thread::spawn(move || {
+                client_loop(id, pipe, Arc::clone(&client_state));
+                client_state.connections.fetch_sub(1, Ordering::SeqCst);
+            });
         }
-    });
-
-    let security =
-        OwnerOnlySecurity::new().map_err(|error| log_master_error(&directory_log, error))?;
-    static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
-    let active_clients = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    loop {
-        let current_name = state.name.lock().expect("name mutex poisoned").clone();
-        let pipe = match create_pipe_instance(&pipe_path(&current_name), &security) {
-            Ok(pipe) => pipe,
-            Err(_) => break,
-        };
-        *state
-            .pending_listener
-            .lock()
-            .expect("pending listener mutex poisoned") = Some(RawHandle(pipe.raw_handle()));
-        let accepted = accept(&pipe);
-        *state
-            .pending_listener
-            .lock()
-            .expect("pending listener mutex poisoned") = None;
-        if accepted.is_err() {
-            continue;
-        }
-        let taken = active_clients.fetch_add(1, Ordering::SeqCst);
-        if taken >= MAX_CLIENTS {
-            active_clients.fetch_sub(1, Ordering::SeqCst);
-            continue;
-        }
-        let id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
-        let client_state = Arc::clone(&state);
-        let counter = Arc::clone(&active_clients);
-        thread::spawn(move || {
-            client_loop(id, pipe, client_state);
-            counter.fetch_sub(1, Ordering::SeqCst);
-        });
+        state.kill_shell();
+        state.finish();
     }
-    state.kill_shell();
-    state.finish();
 }
 
 /// Spawns a detached copy of this executable as `__master <name> <cols>
@@ -2146,7 +2259,7 @@ fn quote_arg(value: &str) -> String {
 }
 
 fn connect_or_create(name: &str, size: TermSize) -> io::Result<AsyncPipe> {
-    if let Ok(pipe) = try_connect(name) {
+    if let Ok(pipe) = connect_running(name, ATTACH_PATIENCE) {
         return Ok(pipe);
     }
 
@@ -2156,15 +2269,22 @@ fn connect_or_create(name: &str, size: TermSize) -> io::Result<AsyncPipe> {
     }
 
     let directory = session_dir(name)?;
+    if holder::is_running(&directory) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the session is running but does not answer",
+        ));
+    }
     std::fs::create_dir_all(&directory)?;
 
     spawn_master(name, size)?;
     drop(lock);
 
-    for _ in 0..80 {
+    let until = Instant::now() + START_PATIENCE;
+    while Instant::now() < until {
         match try_connect(name) {
             Ok(pipe) => return Ok(pipe),
-            Err(_) => thread::sleep(Duration::from_millis(25)),
+            Err(_) => thread::sleep(CONNECT_INTERVAL),
         }
     }
     Err(io::Error::new(
@@ -2189,7 +2309,7 @@ fn sweep_abandoned_sessions(base: &std::path::Path) {
         if path
             .file_name()
             .and_then(|name| name.to_str())
-            .map(|name| try_connect(name).is_ok())
+            .map(is_running)
             .unwrap_or(false)
         {
             continue;
@@ -2231,7 +2351,7 @@ pub(crate) fn session_statuses() -> io::Result<Vec<String>> {
     for directory in directories {
         let name = directory.file_name();
         let Some(name) = name.to_str() else { continue };
-        let Ok(mut pipe) = try_connect(name) else {
+        let Ok(mut pipe) = connect_running(name, COMMAND_PATIENCE) else {
             continue;
         };
         send_frame(&mut pipe, FRAME_STATUS, &[])?;
@@ -2361,7 +2481,7 @@ pub(crate) fn kill_command(name: &str) -> io::Result<()> {
 }
 
 fn control_command(name: &str, kind: u8, payload: &[u8]) -> io::Result<()> {
-    let mut pipe = try_connect(name)?;
+    let mut pipe = connect_running(name, COMMAND_PATIENCE)?;
     send_frame(&mut pipe, kind, payload)?;
     match read_frame(&mut pipe)? {
         (FRAME_OK, _) => Ok(()),
@@ -2850,5 +2970,14 @@ mod relay_input_tests {
         relay_input(Broken, &mut pipe, None, &AtomicUsize::new(0), &detached);
         assert!(detached.load(Ordering::SeqCst));
         assert_eq!(frames(&pipe), vec![(FRAME_STATUS, Vec::new())]);
+    }
+
+    #[test]
+    fn a_renamed_binary_knows_where_the_agent_is_installed() {
+        assert_eq!(
+            installed_name("termphin-agent.exe.old-1a2b"),
+            "termphin-agent.exe"
+        );
+        assert_eq!(installed_name("termphin-agent.exe"), "termphin-agent.exe");
     }
 }

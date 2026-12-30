@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- On Windows, a running session moves to a newly installed version of the agent once nobody is attached, as it does on Linux and macOS: the shell, the program in it and the scrollback stay. A version that fails to take over leaves the session with the old one. Sessions started by 0.27.0 or older stay on their version until they end.
+- On Windows, a crash of the agent no longer ends the session's shell: the agent starts again and picks the session up.
+- On Windows, a command or an agent started from a shell inside the session's shell - `powershell` or `cmd` typed at the prompt - is recognised, with its keyboard, status and notifications. Only the inner shell was seen before.
+- On Windows, two devices opening the same new session at the same moment always get one session.
+
 ## 0.27.0 - 2026-12-30
 
 - `attach` ends with an error, not with success, when the session lets a client go for falling more than 8 MB behind. The session runs on, and an app that read the success as the session's end closed its tab for good.

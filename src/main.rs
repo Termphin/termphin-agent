@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::{Arc, Mutex};
 
+#[cfg_attr(not(windows), allow(dead_code))]
+mod holding;
 mod hooks;
 mod insight;
 mod presence;
@@ -250,15 +252,13 @@ impl OutputLog {
     }
 }
 
-/// The handover a master writes before it execs a newer binary. A binary
-/// that does not print this from `__resume-capable` cannot take a session
-/// over and is never exec'd into one.
-#[cfg(unix)]
+/// The handover a master writes for a newer binary. A binary that does not
+/// print this from `__resume-capable` cannot take a session over and is
+/// never given one.
 pub(crate) const RESUME_FORMAT: u32 = 1;
 
 /// Whether `candidate` is a later `major.minor.patch` than `current`.
 /// Anything that does not parse is not later.
-#[cfg(unix)]
 pub(crate) fn newer_version(candidate: &str, current: &str) -> bool {
     fn parse(version: &str) -> Option<(u64, u64, u64)> {
         let mut parts = version.trim().split('.');
@@ -275,6 +275,82 @@ pub(crate) fn newer_version(candidate: &str, current: &str) -> bool {
     match (parse(candidate), parse(current)) {
         (Some(candidate), Some(current)) => candidate > current,
         _ => false,
+    }
+}
+
+/// Whether the binary at [path] is a later version than this one and can
+/// take a running session over.
+pub(crate) fn can_take_over(path: &Path) -> bool {
+    let run = |arg: &str| {
+        let mut command = process::Command::new(path);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, windows::NO_WINDOW);
+        command
+            .arg(arg)
+            .stdin(process::Stdio::null())
+            .stderr(process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    };
+    let Some(version) = run("version") else {
+        return false;
+    };
+    let Some(version) = version.split_whitespace().nth(1) else {
+        return false;
+    };
+    newer_version(version, env!("CARGO_PKG_VERSION"))
+        && run("__resume-capable").as_deref() == Some(&RESUME_FORMAT.to_string())
+}
+
+pub(crate) const HANDOVER_FILE: &str = "handover";
+pub(crate) const HANDOVER_SCREEN_FILE: &str = "handover.screen";
+#[cfg(unix)]
+pub(crate) const HANDOVER_OUTPUT_FILE: &str = "handover.output";
+
+/// What a master passes on to the binary it execs, besides the screen and
+/// the output log, which go in files of their own.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Handover {
+    pub(crate) name: String,
+    pub(crate) created_at: u64,
+    pub(crate) shell_pid: i32,
+    pub(crate) epoch: u64,
+    pub(crate) total: u64,
+    pub(crate) restored: bool,
+}
+
+impl Handover {
+    pub(crate) fn encode(&self) -> String {
+        format!(
+            "format={}\nname={}\ncreated_at={}\nshell_pid={}\nepoch={}\ntotal={}\nrestored={}\n",
+            RESUME_FORMAT,
+            self.name,
+            self.created_at,
+            self.shell_pid,
+            self.epoch,
+            self.total,
+            u8::from(self.restored)
+        )
+    }
+
+    pub(crate) fn decode(text: &str) -> Option<Self> {
+        let field = |key: &str| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
+        };
+        if field("format")?.parse::<u32>().ok()? != RESUME_FORMAT {
+            return None;
+        }
+        Some(Self {
+            name: field("name")?.to_owned(),
+            created_at: field("created_at")?.parse().ok()?,
+            shell_pid: field("shell_pid")?.parse().ok()?,
+            epoch: field("epoch")?.parse().ok()?,
+            total: field("total")?.parse().ok()?,
+            restored: field("restored")? == "1",
+        })
     }
 }
 
@@ -429,12 +505,12 @@ fn run() -> io::Result<()> {
         // process that spawned it. Not part of the public CLI.
         #[cfg(windows)]
         "__master" => windows::run_as_master(args)?,
+        #[cfg(windows)]
+        "__holder" => windows::run_as_holder(args.collect())?,
         // A running session master asks a new binary whether it can take the
-        // session over, then execs it as `__master-resume`. Not public CLI.
-        #[cfg(unix)]
+        // session over, then runs it as `__master-resume`. Not public CLI.
         "__resume-capable" => println!("{RESUME_FORMAT}"),
-        #[cfg(unix)]
-        "__master-resume" => unix::resume_master(args.collect())?,
+        "__master-resume" => platform::resume_master(args.collect())?,
         "help" | "--help" | "-h" => print!("{USAGE}"),
         _ => {
             eprint!("{USAGE}");
@@ -488,14 +564,20 @@ pub(crate) const SESSION_ID_ENV: &str = "TERMPHIN_SESSION_ID";
 /// `id`: made when the session is new and moving with the directory when it
 /// is renamed. A session restored after a reboot keeps the one it had.
 pub(crate) fn session_id(directory: &Path) -> String {
-    use aes_gcm::aead::OsRng;
-    use aes_gcm::aead::rand_core::RngCore;
     let path = directory.join("id");
     if let Ok(text) = std::fs::read_to_string(&path)
         && valid_session_id(text.trim())
     {
         return text.trim().to_owned();
     }
+    let id = random_id();
+    let _ = std::fs::write(&path, &id);
+    id
+}
+
+pub(crate) fn random_id() -> String {
+    use aes_gcm::aead::OsRng;
+    use aes_gcm::aead::rand_core::RngCore;
     let mut bytes = [0_u8; 12];
     if OsRng.try_fill_bytes(&mut bytes).is_err() {
         let nanos = std::time::SystemTime::now()
@@ -504,9 +586,7 @@ pub(crate) fn session_id(directory: &Path) -> String {
             .unwrap_or(0);
         bytes.copy_from_slice(&nanos.to_le_bytes()[..12]);
     }
-    let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    let _ = std::fs::write(&path, &id);
-    id
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub(crate) fn valid_session_id(text: &str) -> bool {
@@ -1770,27 +1850,28 @@ impl History {
         }
     }
 
-    /// A history taken over from a master that exec'd a newer binary: the
+    /// A history taken over from a master that a newer binary replaced: the
     /// screen as [`Self::snapshot`] drew it, and the raw output log as it
     /// was, so a client resuming from an offset carries on as if nothing
     /// had happened.
-    #[cfg(unix)]
     pub(crate) fn resumed(
         rows: u16,
         cols: u16,
         screen: &[u8],
-        output: OutputLog,
+        #[cfg(unix)] output: OutputLog,
         restored: bool,
     ) -> Self {
         let mut history = Self::new(rows, cols);
         history.process(screen);
         history.reached = history.written_row();
-        history.output = output;
+        #[cfg(unix)]
+        {
+            history.output = output;
+        }
         history.restored = restored;
         history
     }
 
-    #[cfg(unix)]
     pub(crate) fn restored(&self) -> bool {
         self.restored
     }
@@ -3595,6 +3676,7 @@ mod tests {
             20,
             40,
             &history.snapshot(),
+            #[cfg(unix)]
             OutputLog::new(OUTPUT_LOG_BYTES),
             false,
         );

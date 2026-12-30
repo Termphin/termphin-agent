@@ -49,6 +49,14 @@ can reach it is already running as your user, and could read the PTY anyway.
 
 A few things work differently on Windows:
 
+- **A session is two processes.** A pseudo console dies with the process that
+  made it, and Windows has no `exec` to turn a running process into a newer
+  version. So one small process, the holder, has the console and the shell and
+  nothing else, and a second one does the rest. After an update the second is
+  replaced by the new version once nobody is attached, and what runs in the
+  session goes on. If the new version does not manage to take over, the old
+  one carries on; if the second process crashes, the holder starts it again.
+  Sessions started by 0.27.0 or older stay on the version that started them.
 - **Resize** during an attach is polled every 100ms instead of delivered
   instantly. The module doc in `src/windows.rs` explains why.
 - **The working directory** cannot be read from outside the process, because
