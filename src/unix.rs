@@ -19,10 +19,11 @@ use crate::{
     Ending, FRAME_ATTACH, FRAME_CONTROL, FRAME_CONTROL_STATE, FRAME_DEVICE, FRAME_DEVICE_CONTROL,
     FRAME_ERROR, FRAME_EXIT, FRAME_HISTORY, FRAME_INPUT, FRAME_KILL, FRAME_OK, FRAME_OUTPUT,
     FRAME_PRESENCE, FRAME_RENAME, FRAME_REPLAY_DONE, FRAME_RESIZE, FRAME_RESUME, FRAME_RESUME_DONE,
-    FRAME_STATUS, FRAME_STATUS_RESPONSE, HANDSHAKE_TIMEOUT, History, MAX_CLIENTS, OutputPosition,
-    PRESENCE_BACK_MARKER, PresenceEvent, PresenceKeys, REPLAY_CHUNK_SIZE, REPLAY_END_MARKER,
-    RESUME_END_MARKER, RestoreState, SCROLLBACK_FLUSH_EVERY_TICKS, SESSION_ENV, TermSize, Typed,
-    Viewers, control_marker, decode_size, devices_field, encode_control_state, encode_size,
+    FRAME_STATUS, FRAME_STATUS_RESPONSE, HANDOVER_FILE, HANDOVER_OUTPUT_FILE, HANDOVER_SCREEN_FILE,
+    HANDSHAKE_TIMEOUT, Handover, History, MAX_CLIENTS, OutputPosition, PRESENCE_BACK_MARKER,
+    PresenceEvent, PresenceKeys, REPLAY_CHUNK_SIZE, REPLAY_END_MARKER, RESUME_END_MARKER,
+    RestoreState, SCROLLBACK_FLUSH_EVERY_TICKS, SESSION_ENV, TermSize, Typed, Viewers,
+    can_take_over, control_marker, decode_size, devices_field, encode_control_state, encode_size,
     invalid_input, offset_marker, read_frame, send_frame, validate_name,
 };
 
@@ -2720,55 +2721,6 @@ fn spawn_persistence_thread(state: Arc<MasterState>) {
     });
 }
 
-const HANDOVER_FILE: &str = "handover";
-const HANDOVER_SCREEN_FILE: &str = "handover.screen";
-const HANDOVER_OUTPUT_FILE: &str = "handover.output";
-
-/// What a master passes on to the binary it execs, besides the screen and
-/// the output log, which go in files of their own.
-#[derive(Debug, PartialEq)]
-struct Handover {
-    name: String,
-    created_at: u64,
-    shell_pid: libc::pid_t,
-    epoch: u64,
-    total: u64,
-    restored: bool,
-}
-
-impl Handover {
-    fn encode(&self) -> String {
-        format!(
-            "format={}\nname={}\ncreated_at={}\nshell_pid={}\nepoch={}\ntotal={}\nrestored={}\n",
-            crate::RESUME_FORMAT,
-            self.name,
-            self.created_at,
-            self.shell_pid,
-            self.epoch,
-            self.total,
-            u8::from(self.restored)
-        )
-    }
-
-    fn decode(text: &str) -> Option<Self> {
-        let field = |key: &str| {
-            text.lines()
-                .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))
-        };
-        if field("format")?.parse::<u32>().ok()? != crate::RESUME_FORMAT {
-            return None;
-        }
-        Some(Self {
-            name: field("name")?.to_owned(),
-            created_at: field("created_at")?.parse().ok()?,
-            shell_pid: field("shell_pid")?.parse().ok()?,
-            epoch: field("epoch")?.parse().ok()?,
-            total: field("total")?.parse().ok()?,
-            restored: field("restored")? == "1",
-        })
-    }
-}
-
 fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -2792,29 +2744,6 @@ fn set_cloexec(fd: RawFd, on: bool) {
             libc::fcntl(fd, libc::F_SETFD, flags);
         }
     }
-}
-
-/// Whether the binary at [path] is a later version than this one and can
-/// take a running session over.
-fn can_take_over(path: &Path) -> bool {
-    let run = |arg: &str| {
-        process::Command::new(path)
-            .arg(arg)
-            .stdin(process::Stdio::null())
-            .stderr(process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    };
-    let Some(version) = run("version") else {
-        return false;
-    };
-    let Some(version) = version.split_whitespace().nth(1) else {
-        return false;
-    };
-    crate::newer_version(version, env!("CARGO_PKG_VERSION"))
-        && run("__resume-capable").as_deref() == Some(&crate::RESUME_FORMAT.to_string())
 }
 
 /// What to go on when the handover cannot be read - removed, cut short by

@@ -295,6 +295,128 @@ fn innermost(
     None
 }
 
+/// How many shells deep [`command_in_front`] looks.
+const MAX_SHELL_DEPTH: usize = 16;
+
+/// The command in front in the shell [shell]: the child it is running
+/// ([running]), or, while that is itself a shell somebody types into, what
+/// is in front there. Such a shell stands for itself while it is idle, as on
+/// Unix, and one that runs a script or a given command does so all along, so
+/// that what the script runs is not taken for commands of its own.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn command_in_front(
+    shell: u32,
+    running: impl Fn(u32) -> Option<u32>,
+    arguments: impl Fn(u32) -> Option<Vec<String>>,
+) -> Option<u32> {
+    let mut front = running(shell)?;
+    for _ in 0..MAX_SHELL_DEPTH {
+        if !arguments(front).is_some_and(|line| is_typed_into(&line)) {
+            break;
+        }
+        match running(front) {
+            Some(child) => front = child,
+            None => break,
+        }
+    }
+    Some(front)
+}
+
+/// Whether the command line [arguments] starts a shell that reads commands
+/// from its user instead of running what it was given.
+fn is_typed_into(arguments: &[String]) -> bool {
+    let Some((program, rest)) = arguments.split_first() else {
+        return false;
+    };
+    let program = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    match program.trim_end_matches(".exe") {
+        "cmd" => !rest.iter().any(|argument| {
+            let argument = argument.to_ascii_lowercase();
+            argument.contains("/c") || argument.contains("/r")
+        }),
+        "powershell" | "pwsh" => powershell_is_typed_into(rest),
+        "bash" | "sh" | "zsh" | "fish" | "nu" | "dash" | "ksh" => rest.iter().all(|argument| {
+            argument.starts_with("--") && argument != "--command" && argument != "--commands"
+                || argument.starts_with('-')
+                    && !argument.starts_with("--")
+                    && !argument.contains('c')
+        }),
+        _ => false,
+    }
+}
+
+/// PowerShell's parameters that take a value and leave it a shell to type
+/// into, each with how few letters of it are enough.
+const POWERSHELL_VALUES: [(&str, usize); 11] = [
+    ("executionpolicy", 2),
+    ("ep", 2),
+    ("version", 1),
+    ("workingdirectory", 2),
+    ("wd", 2),
+    ("windowstyle", 1),
+    ("outputformat", 1),
+    ("inputformat", 2),
+    ("psconsolefile", 1),
+    ("configurationname", 6),
+    ("settingsfile", 2),
+];
+
+/// PowerShell's switches that leave it a shell to type into, the same way.
+const POWERSHELL_SWITCHES: [(&str, usize); 6] = [
+    ("nologo", 3),
+    ("noprofile", 3),
+    ("interactive", 1),
+    ("login", 1),
+    ("sta", 3),
+    ("mta", 1),
+];
+
+/// Whether PowerShell started with [arguments] reads commands from its user:
+/// `-NoExit` says so, and otherwise anything that is neither a switch nor a
+/// parameter known to leave it so is a command, or a file with one.
+fn powershell_is_typed_into(arguments: &[String]) -> bool {
+    let names: Vec<Option<String>> = arguments
+        .iter()
+        .map(|argument| {
+            argument
+                .strip_prefix(['-', '/'])
+                .map(|name| name.trim_start_matches('-').to_ascii_lowercase())
+        })
+        .collect();
+    let means =
+        |name: &str, known: &str, least: usize| name.len() >= least && known.starts_with(name);
+    let mut index = 0;
+    let mut runs_something = false;
+    while index < names.len() {
+        let Some(name) = names[index].as_deref() else {
+            runs_something = true;
+            break;
+        };
+        if means(name, "noexit", 3) {
+            return true;
+        }
+        if POWERSHELL_VALUES
+            .iter()
+            .any(|&(known, least)| means(name, known, least))
+        {
+            index += 2;
+        } else if POWERSHELL_SWITCHES
+            .iter()
+            .any(|&(known, least)| means(name, known, least))
+        {
+            index += 1;
+        } else {
+            runs_something = true;
+            break;
+        }
+    }
+    !runs_something
+}
+
 /// Whether [name] - a program file, or a command whose first word is one -
 /// is a shell or `env`, which only runs another command.
 fn is_wrapper(name: &str) -> bool {
@@ -323,6 +445,82 @@ pub(crate) fn still_running_line(names: &[String], more: usize) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn line(text: &str) -> Vec<String> {
+        crate::relay::split_command_line(text)
+    }
+
+    #[test]
+    fn a_shell_somebody_types_into_is_told_from_one_that_runs_something() {
+        for typed_into in [
+            "cmd",
+            r"C:\Windows\System32\cmd.exe",
+            "cmd /k title work",
+            "powershell",
+            r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#,
+            "powershell -NoProfile -ExecutionPolicy Bypass",
+            "powershell -ep bypass",
+            "powershell -NoExit -File setup.ps1",
+            "powershell -NoExit -Command . ./env.ps1",
+            "pwsh -wd C:/work",
+            "bash",
+            "bash --login -i",
+        ] {
+            assert!(is_typed_into(&line(typed_into)), "{typed_into}");
+        }
+        for runs_something in [
+            "cmd /c build.bat",
+            "cmd.exe /d /s /c npm run dev",
+            "cmd /C\"npm run dev\"",
+            "powershell -File build.ps1",
+            "powershell -NoProfile -Command Get-Date",
+            "powershell -c Get-Date",
+            "powershell -EncodedCommand RwBlAHQA",
+            "powershell -enc RwBlAHQA",
+            "powershell Get-Date",
+            "powershell -ExecutionPolicy Bypass ./build.ps1",
+            "bash build.sh",
+            "bash -lc make",
+            "claude",
+            "node cli.js",
+        ] {
+            assert!(!is_typed_into(&line(runs_something)), "{runs_something}");
+        }
+    }
+
+    #[test]
+    fn a_command_in_a_shell_inside_the_shell_is_the_one_in_front() {
+        let in_front = |processes: &[(u32, u32, &str)]| {
+            command_in_front(
+                1,
+                |pid| {
+                    let children = processes.iter().filter(|(_, parent, _)| *parent == pid);
+                    children.map(|(child, _, _)| *child).next_back()
+                },
+                |pid| {
+                    let process = processes.iter().find(|(own, _, _)| *own == pid)?;
+                    Some(line(process.2))
+                },
+            )
+        };
+        assert_eq!(in_front(&[]), None);
+        assert_eq!(in_front(&[(2, 1, "claude")]), Some(2));
+        assert_eq!(in_front(&[(2, 1, "powershell")]), Some(2));
+        assert_eq!(in_front(&[(2, 1, "powershell"), (3, 2, "claude")]), Some(3));
+        assert_eq!(
+            in_front(&[(2, 1, "cmd"), (3, 2, "powershell"), (4, 3, "claude")]),
+            Some(4)
+        );
+        assert_eq!(
+            in_front(&[(2, 1, "cmd /c build.bat"), (3, 2, "cl a.c")]),
+            Some(2)
+        );
+        assert_eq!(
+            in_front(&[(2, 1, "claude"), (3, 2, "powershell"), (4, 3, "git status")]),
+            Some(2)
+        );
+        assert_eq!(in_front(&[(1, 1, "cmd")]), Some(1));
+    }
 
     fn tree(pairs: &[(u32, u32)]) -> HashMap<u32, u32> {
         pairs.iter().copied().collect()
