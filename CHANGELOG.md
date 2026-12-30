@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.27.0 - 2026-12-30
 
 - `attach` ends with an error, not with success, when the session lets a client go for falling more than 8 MB behind. The session runs on, and an app that read the success as the session's end closed its tab for good.
 - On Windows, characters the keyboard layout has no key for - the euro sign, dashes, arrows, emoji - reach the session instead of disappearing.
